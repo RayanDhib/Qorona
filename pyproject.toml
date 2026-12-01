@@ -20,7 +20,7 @@ dependencies = [
     # h5py (→ MAS HDF5 input off, install hint shown).
     "numpy>=1.24",
     "scipy>=1.10",
-    "astropy>=6.0",
+    "astropy>=7.1",
     # [map] for the FITS/WCS export.
     "sunpy[map]>=5.0",
     "rich>=13.0",
