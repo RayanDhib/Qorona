@@ -62,9 +62,9 @@ nav:
       - EUV imaging: products/euv.md
       - Q-maps: products/qmaps.md
       - Field lines: products/fieldlines.md
-      - Rotation movies: products/rotation.md
   - Guides:
       - Camera and viewpoint: camera.md
+      - Movies: movies.md
       - Solution time and frame: time-and-frame.md
       - The Q⊥ volume: qperp-volume.md
       - Export to JHelioviewer: jhelioviewer.md

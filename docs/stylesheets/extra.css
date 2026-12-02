@@ -18,9 +18,10 @@
   --md-code-hl-number-color: var(--md-code-fg-color);
 }
 
-/* Figures render at native resolution but display capped, so pages stay scannable;
+/* Figures and movies render at native resolution but display capped, so pages stay scannable;
    wide figures (e.g. Q-maps) are bounded by the column width instead. */
-.md-typeset img {
+.md-typeset img,
+.md-typeset video {
   display: block;
   margin: 0 auto;
   max-width: 100%;
@@ -28,7 +29,8 @@
   width: auto;
 }
 
-.md-typeset table img {
+.md-typeset table img,
+.md-typeset table video {
   max-height: none;
 }
 
