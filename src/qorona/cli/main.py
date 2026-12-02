@@ -24,12 +24,15 @@ stamp.
 from __future__ import annotations
 
 import os
+import tempfile
 import time
 import warnings
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import click
 
@@ -58,6 +61,7 @@ from qorona.config import (
     FIELDLINES_EXPORT_FORMATS,
     FRAME_ALIASES,
     ICARUS_FRAME,
+    MOVIE_FORMATS,
     OCCULT_MODES,
     POLARITY_MODES,
     PRECISION_MODES,
@@ -77,6 +81,7 @@ from qorona.config import (
     GridConfig,
     IcarusRunConfig,
     InputConfig,
+    MovieConfig,
     OutputConfig,
     QMapConfig,
     RenderConfig,
@@ -85,9 +90,20 @@ from qorona.config import (
     WeightingConfig,
     frame_from_provenance,
 )
-from qorona.console import console, print_step, print_success, print_warning
+from qorona.console import (
+    console,
+    print_step,
+    print_success,
+    print_warning,
+    progress_bar,
+    status,
+    warnings_once,
+)
 from qorona.io.fieldlines_export import write_fieldlines_json
+from qorona.io.movie import check_encoder, write_movie
 from qorona.io.output import (
+    euv_display_range,
+    euv_paths,
     export_brightness,
     export_euv,
     write_brightness,
@@ -101,6 +117,12 @@ from qorona.io.readers.icarus import read_icarus_par, snapshot_time
 from qorona.radiation.punch_l3 import PunchL3Result
 from qorona.radiation.response import ABUNDANCE_SETS, CHANNELS
 
+if TYPE_CHECKING:
+    from qorona.field.density import DensityVolume
+    from qorona.field.plasma import PlasmaVolume
+    from qorona.field.sampled import SampledField
+    from qorona.squashing.volume import QPerpVolume
+
 #: Default image dimension used only when exactly one of ``--width`` / ``--height`` is supplied; the
 #: full default ``pixels`` otherwise lives once on :class:`~qorona.config.CameraConfig`.
 _DEFAULT_DIMENSION = 1024
@@ -113,6 +135,14 @@ _WL_DEFAULT_DIMENSION = 1024
 #: canonical ``--fov 8`` eclipse framing so the streamers keep headroom instead of touching the
 #: frame. ``--fov`` overrides it.
 _WL_DEFAULT_FOV = 10.0
+
+#: Default frame size of a ``rotate`` movie, smaller than a single image so that a turn renders
+#: fast and the movie file stays small; ``--width`` / ``--height`` override it.
+_MOVIE_DEFAULT_DIMENSION = 512
+
+#: Default body treatment of a ``rotate q`` movie: the composite view, whose filled disk shows the
+#: near-side structure turn with the corona; ``--occult`` overrides it.
+_MOVIE_OCCULT = "composite"
 
 
 # --- Reusable option groups --------------------------------------------------------------------
@@ -169,6 +199,28 @@ def _canonical_frame(ctx: click.Context, param: click.Parameter, value: str | No
 
 
 _FRAME_CHOICES = click.Choice(SOLUTION_FRAMES + tuple(FRAME_ALIASES))
+
+#: The epoch and frame overrides of a built volume (the ``render`` and ``rotate q`` inputs).
+_volume_override_options = _compose(
+    option(
+        "--timestamp",
+        default=None,
+        callback=_valid_timestamp,
+        section="Input",
+        advanced=True,
+        help="Override the volume's timestamp for the stamp (re-derives CR/JD).",
+    ),
+    option(
+        "--frame",
+        type=_FRAME_CHOICES,
+        default=None,
+        callback=_canonical_frame,
+        section="Input",
+        advanced=True,
+        help="Declare or override the volume's solution frame: carrington or stonyhurst (heeq "
+        "accepted).",
+    ),
+)
 
 
 _input_options = _compose(
@@ -679,98 +731,105 @@ _weighting_options = _compose(
         help="Geometric depth-weighting preset (default large-fov).",
     ),
 )
-_render_options = _compose(
-    option(
-        "--display",
-        type=click.Choice(DISPLAY_MODES),
-        default=None,
-        section="Render",
-        advanced=True,
-        help="Depth-colour reconstruction (default balanced).",
-    ),
-    option(
-        "--polarity-mode",
-        type=click.Choice(POLARITY_MODES),
-        default=None,
-        section="Render",
-        help="Colour by magnetic polarity: hue=warm outward/cool inward (default none).",
-    ),
-    option(
-        "--occult",
-        type=click.Choice(OCCULT_MODES),
-        default=None,
-        section="Render",
-        help="Body treatment: eclipse (dark disk), opaque (solid 3-D body), composite (the "
-        "eclipse view with the disk filled by the near-limb view, toned down), none "
-        "(default eclipse).",
-    ),
-    option(
-        "--r-occult",
-        type=float,
-        default=None,
-        section="Render",
-        advanced=True,
-        help="Body/occulter radius in R_sun (default: corona 1.0, heliosphere the inner shell).",
-    ),
-    option(
-        "--occult-softness",
-        type=float,
-        default=None,
-        section="Render",
-        advanced=True,
-        help="Eclipse-edge feather in R_sun (default 0.03).",
-    ),
-    option(
-        "--disk-tone",
-        type=float,
-        default=None,
-        section="Render",
-        advanced=True,
-        help="Composite mode: disk brightness relative to the inner corona (default 0.8).",
-    ),
-    option(
-        "--disk-desat",
-        type=float,
-        default=None,
-        section="Render",
-        advanced=True,
-        help="Composite mode: disk desaturation, 0-1 (default 0.4).",
-    ),
-    option(
-        "--clamp",
-        type=float,
-        nargs=2,
-        default=None,
-        section="Render",
-        advanced=True,
-        help="Display log10 Q⊥ clamp 'LOW HIGH' (default log10(2) 7.0).",
-    ),
-    option(
-        "--floor/--no-floor",
-        "floor",
-        default=None,
-        section="Render",
-        advanced=True,
-        help="Apply the lower display clamp; --no-floor keeps the sub-floor tail (default on).",
-    ),
-    option(
-        "--step",
-        type=float,
-        default=None,
-        section="Render",
-        help="Line-of-sight sample spacing in R_sun (default: corona 0.02, heliosphere 2 x outer "
-        "radius/1250, or fov/1250 with --projection orthographic).",
-    ),
-    option(
-        "--percentiles",
-        type=float,
-        nargs=2,
-        default=None,
-        section="Render",
-        advanced=True,
-        help="Per-channel stretch percentiles 'LOW HIGH' (default 1.0 99.5).",
-    ),
-)
+
+
+def _render_options(occult_default: str = "eclipse") -> Callable[[Callable], Callable]:
+    """The render option group; ``occult_default`` is the ``--occult`` default its help states."""
+    return _compose(
+        option(
+            "--display",
+            type=click.Choice(DISPLAY_MODES),
+            default=None,
+            section="Render",
+            advanced=True,
+            help="Depth-colour reconstruction (default balanced).",
+        ),
+        option(
+            "--polarity-mode",
+            type=click.Choice(POLARITY_MODES),
+            default=None,
+            section="Render",
+            help="Colour by magnetic polarity: hue=warm outward/cool inward (default none).",
+        ),
+        option(
+            "--occult",
+            type=click.Choice(OCCULT_MODES),
+            default=None,
+            section="Render",
+            help="Body treatment: eclipse (dark disk), opaque (solid 3-D body), composite (the "
+            "eclipse view with the disk filled by the near-limb view, toned down), none "
+            f"(default {occult_default}).",
+        ),
+        option(
+            "--r-occult",
+            type=float,
+            default=None,
+            section="Render",
+            advanced=True,
+            help="Body/occulter radius in R_sun (default: corona 1.0, heliosphere the inner "
+            "shell).",
+        ),
+        option(
+            "--occult-softness",
+            type=float,
+            default=None,
+            section="Render",
+            advanced=True,
+            help="Eclipse-edge feather in R_sun (default 0.03).",
+        ),
+        option(
+            "--disk-tone",
+            type=float,
+            default=None,
+            section="Render",
+            advanced=True,
+            help="Composite mode: disk brightness relative to the inner corona (default 0.8).",
+        ),
+        option(
+            "--disk-desat",
+            type=float,
+            default=None,
+            section="Render",
+            advanced=True,
+            help="Composite mode: disk desaturation, 0-1 (default 0.4).",
+        ),
+        option(
+            "--clamp",
+            type=float,
+            nargs=2,
+            default=None,
+            section="Render",
+            advanced=True,
+            help="Display log10 Q⊥ clamp 'LOW HIGH' (default log10(2) 7.0).",
+        ),
+        option(
+            "--floor/--no-floor",
+            "floor",
+            default=None,
+            section="Render",
+            advanced=True,
+            help="Apply the lower display clamp; --no-floor keeps the sub-floor tail (default on).",
+        ),
+        option(
+            "--step",
+            type=float,
+            default=None,
+            section="Render",
+            help="Line-of-sight sample spacing in R_sun (default: corona 0.02, heliosphere 2 x "
+            "outer radius/1250, or fov/1250 with --projection orthographic).",
+        ),
+        option(
+            "--percentiles",
+            type=float,
+            nargs=2,
+            default=None,
+            section="Render",
+            advanced=True,
+            help="Per-channel stretch percentiles 'LOW HIGH' (default 1.0 99.5).",
+        ),
+    )
+
+
 _annotate_options = _compose(
     option(
         "--annotate/--no-annotate",
@@ -998,17 +1057,6 @@ _brightness_options = _compose(
         "(needs sunkit-image).",
     ),
     option(
-        "--export",
-        "export_formats",
-        type=click.Choice(EXPORT_FORMATS),
-        multiple=True,
-        section="Output",
-        advanced=True,
-        help="Also write raw data beside the PNG; repeatable. npz: both raw frames + image "
-        "coordinates (R_sun, or degrees for the perspective camera). fits: the display frame + "
-        "raw frames, WCS-registered (needs a timestamp).",
-    ),
-    option(
         "--limb-darkening",
         "limb_darkening",
         type=float,
@@ -1077,16 +1125,29 @@ _brightness_options = _compose(
         help="Per-image stretch percentiles 'LOW HIGH' (default 1 99.5; use 0 100 for the "
         "full untrimmed range).",
     ),
-    option(
-        "--punch-l3",
-        is_flag=True,
-        default=False,
-        section="Brightness",
-        help="Apply the PUNCH Level 3 background treatment: for each pixel, subtract its usual "
-        "brightness over 16 days before and after, as PUNCH does, so the pixel values compare "
-        "with PUNCH Level 3 images. Needs --instrument and the solution time; the observer is "
-        "Earth.",
-    ),
+)
+#: The ``wl`` options that ``rotate wl`` does not offer: the data export and the PUNCH Level 3
+#: treatment. ``wl`` declares them right after :data:`_brightness_options`.
+_brightness_export_option = option(
+    "--export",
+    "export_formats",
+    type=click.Choice(EXPORT_FORMATS),
+    multiple=True,
+    section="Output",
+    advanced=True,
+    help="Also write raw data beside the PNG; repeatable. npz: both raw frames + image "
+    "coordinates (R_sun, or degrees for the perspective camera). fits: the display frame + "
+    "raw frames, WCS-registered (needs a timestamp).",
+)
+_punch_l3_option = option(
+    "--punch-l3",
+    is_flag=True,
+    default=False,
+    section="Brightness",
+    help="Apply the PUNCH Level 3 background treatment: for each pixel, subtract its usual "
+    "brightness over 16 days before and after, as PUNCH does, so the pixel values compare "
+    "with PUNCH Level 3 images. Needs --instrument and the solution time; the observer is "
+    "Earth.",
 )
 
 
@@ -1183,17 +1244,19 @@ _euv_options = _compose(
         advanced=True,
         help="Line-of-sight sample spacing in R_sun (default 0.001).",
     ),
-    option(
-        "--export",
-        "export_formats",
-        type=click.Choice(("npz", "fits")),
-        multiple=True,
-        section="Output",
-        advanced=True,
-        help="Also write the physical frame of each channel beside its PNG; repeatable. npz: "
-        "the frame and the image axes in degrees. fits: the frame, WCS-registered (needs a "
-        "timestamp).",
-    ),
+)
+#: The ``euv`` data export, which ``rotate euv`` does not offer. ``euv`` declares it right after
+#: :data:`_euv_options`.
+_euv_export_option = option(
+    "--export",
+    "export_formats",
+    type=click.Choice(("npz", "fits")),
+    multiple=True,
+    section="Output",
+    advanced=True,
+    help="Also write the physical frame of each channel beside its PNG; repeatable. npz: "
+    "the frame and the image axes in degrees. fits: the frame, WCS-registered (needs a "
+    "timestamp).",
 )
 
 
@@ -1236,6 +1299,76 @@ _quality_option = option(
     help="Volume quality preset: fast (= --resolution-factor 1 --supersample 2, ~12M voxels at "
     "the default grid), standard (= 2/4, ~100M, the default), high (= 3/6, ~336M). Explicit "
     "--resolution-factor / --supersample override the preset.",
+)
+
+
+def _movie_output(ctx: click.Context, param: click.Parameter, value: Path | None) -> Path | None:
+    """Validate a movie path at parse time, before any frame renders.
+
+    The path must be writable (:func:`_writable_output`) and end in a movie format
+    (:data:`~qorona.config.MOVIE_FORMATS`); an ``.mp4`` also needs ffmpeg on ``PATH``.
+    """
+    value = _writable_output(ctx, param, value)
+    if value is None:
+        return value
+    if value.suffix.lower().lstrip(".") not in MOVIE_FORMATS:
+        raise click.BadParameter(f"the movie must be a .mp4 or a .gif, got {value.name!r}")
+    try:
+        check_encoder(value)
+    except RuntimeError as error:
+        raise click.BadParameter(str(error)) from error
+    return value
+
+
+def _writable_directory(
+    ctx: click.Context, param: click.Parameter, value: Path | None
+) -> Path | None:
+    """Create a directory option at parse time and check that it is writable."""
+    if value is None:
+        return value
+    try:
+        value.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise click.BadParameter(f"cannot create directory {value}: {error}") from error
+    if not os.access(value, os.W_OK):
+        raise click.BadParameter(f"directory is not writable: {value}")
+    return value
+
+
+_movie_output_option = click.option(
+    "-o",
+    "--output",
+    "output_path",
+    required=True,
+    type=click.Path(dir_okay=False, path_type=Path),
+    callback=_movie_output,
+    help="Destination movie: .mp4 (needs ffmpeg on PATH) or .gif.",
+)
+_movie_options = _compose(
+    option(
+        "--frames",
+        type=int,
+        default=None,
+        section="Movie",
+        help="Frames in one turn; the camera longitude decreases by 360/N degrees from one frame "
+        "to the next (default 72).",
+    ),
+    option(
+        "--fps",
+        type=float,
+        default=None,
+        section="Movie",
+        help="Frames per second of the movie (default 12).",
+    ),
+    option(
+        "--keep-frames",
+        "keep_frames",
+        type=click.Path(file_okay=False, path_type=Path),
+        default=None,
+        callback=_writable_directory,
+        section="Movie",
+        help="Also keep the PNG frames in this directory (default: a temporary directory).",
+    ),
 )
 
 
@@ -1659,6 +1792,13 @@ def _output_config(kw: dict[str, Any], output_path: Path) -> OutputConfig:
     return OutputConfig(**fields)
 
 
+def _movie_config(kw: dict[str, Any], output_path: Path) -> MovieConfig:
+    try:
+        return MovieConfig(path=output_path, **_present(kw, "frames", "fps", "keep_frames"))
+    except ValueError as error:
+        raise click.UsageError(str(error)) from error
+
+
 def _fieldlines_config(kw: dict[str, Any], workers: int | None) -> FieldLinesConfig:
     fields = _present(
         kw,
@@ -1908,6 +2048,496 @@ def _warn_qmap_outer_radius(
     console.print(f"[dim]{_rebuild_command(build_prov, radius)}[/dim]")
 
 
+# --- Product jobs ------------------------------------------------------------------------------
+# The image products (`render`, `wl`, `euv`) run in two steps. The prepare step does the checks,
+# loads or builds the input, and resolves the configs and the start camera into a job. The job's
+# render step renders one camera and writes its images. A single-image command renders the start
+# camera once; `rotate` renders a camera for each frame of the turn off the same input.
+
+
+@dataclass(frozen=True)
+class _Rendered:
+    """One rendered camera: the files written (images first), the provenance and the render time
+    in seconds."""
+
+    written: list[Path]
+    provenance: dict[str, Any]
+    seconds: float
+
+
+class _ProductJob(Protocol):
+    """An image product with its input loaded, ready to render and write any camera."""
+
+    #: The resolved start camera.
+    camera: CameraConfig
+    #: The output settings of the start image.
+    output_cfg: OutputConfig
+    #: The prepare stages, in seconds, for the end-of-run summary.
+    timings: dict[str, float]
+    #: The summary timing key of the render step.
+    stage: str
+
+    def render(
+        self, camera: CameraConfig, output_cfg: OutputConfig, *, show_progress: bool
+    ) -> _Rendered:
+        """Render ``camera`` and write its images to ``output_cfg``."""
+        ...
+
+    def image_paths(self, output_cfg: OutputConfig) -> list[Path]:
+        """The images that a frame writes for ``output_cfg``, in write order."""
+        ...
+
+
+@dataclass
+class _RenderJob:
+    """The ``render`` product: a built Q⊥ volume, its render settings and the start camera."""
+
+    volume: QPerpVolume
+    density: DensityVolume | None
+    build_prov: dict[str, Any]
+    category: str
+    weighting_cfg: WeightingConfig
+    render_cfg: RenderConfig
+    camera: CameraConfig
+    output_cfg: OutputConfig
+    timestamp_override: str | None
+    frame_override: str | None
+    timings: dict[str, float]
+    stage: str = "render"
+
+    def render(
+        self, camera: CameraConfig, output_cfg: OutputConfig, *, show_progress: bool
+    ) -> _Rendered:
+        start = time.perf_counter()
+        result = pipeline.render_volume(
+            self.volume,
+            camera,
+            self.weighting_cfg,
+            self.render_cfg,
+            category=self.category,
+            density=self.density,
+            show_progress=show_progress,
+        )
+        seconds = time.perf_counter() - start
+        provenance = pipeline.render_provenance(
+            self.build_prov,
+            camera,
+            self.weighting_cfg,
+            self.render_cfg,
+            output_cfg,
+            result,
+            timestamp_override=self.timestamp_override,
+            frame_override=self.frame_override,
+        )
+        return _Rendered(write_outputs(result, output_cfg, provenance), provenance, seconds)
+
+    def image_paths(self, output_cfg: OutputConfig) -> list[Path]:
+        return [output_cfg.path]
+
+
+def _prepare_render(
+    volume_path: Path,
+    output_path: Path,
+    kw: dict[str, Any],
+    *,
+    timestamp: str | None,
+    frame: str | None,
+    workers: int | None,
+    default_dimension: int = _DEFAULT_DIMENSION,
+) -> _RenderJob:
+    """Load a built volume and resolve the ``render`` configs and the start camera."""
+    weighting_cfg = _weighting_config(kw)
+    render_cfg = _render_config(kw, workers)
+    output_cfg = _output_config(kw, output_path)
+
+    print_step(f"Loading volume [bold]{volume_path.name}[/bold]")
+    try:
+        volume, density, build_prov = pipeline.load_volume(volume_path)
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
+    resolved_timestamp = timestamp or build_prov.get("input", {}).get("timestamp")
+    if "fits" in output_cfg.export_formats and not resolved_timestamp:
+        raise click.ClickException(
+            "--export fits needs a timestamp for DATE-OBS and the observer ephemeris; "
+            "pass --timestamp (or bake the volume with one)"
+        )
+    declared_frame = _declared_frame(frame, build_prov, timestamp)
+    _frame_gate(declared_frame, _frame_consumers(kw, output_cfg))
+    # The volume renders as built, so the category is the one recorded in its provenance (old
+    # volumes default to corona).
+    category = build_prov.get("input", {}).get("category", "corona")
+    camera_cfg = _camera_config(
+        kw,
+        category=category,
+        default_dimension=default_dimension,
+        timestamp=resolved_timestamp,
+        frame=declared_frame,
+    )
+    # Pre-resolve the shell-dependent sentinels at the edge so provenance and the stamp spell the
+    # resolved numbers; the pipeline's own resolution then no-ops.
+    inner, outer = float(volume.grid.radii[0]), float(volume.grid.radii[-1])
+    camera_cfg = _resolved_camera(camera_cfg, category, inner, outer)
+    render_cfg = pipeline.resolve_render(render_cfg, category, camera_cfg, inner, outer)
+    return _RenderJob(
+        volume=volume,
+        density=density,
+        build_prov=build_prov,
+        category=category,
+        weighting_cfg=weighting_cfg,
+        render_cfg=render_cfg,
+        camera=camera_cfg,
+        output_cfg=output_cfg,
+        timestamp_override=timestamp,
+        frame_override=frame,
+        timings={},
+    )
+
+
+@dataclass
+class _BrightnessJob:
+    """The ``wl`` product: an electron density, the brightness settings and the start camera.
+
+    A ``.qor`` input carries its ``build_prov``; a raw solution carries ``input_cfg``,
+    ``grid_cfg`` and the resampled ``field`` instead. ``timestamp`` is the resolved epoch of the
+    PUNCH Level 3 treatment; ``timestamp_override`` and ``frame_override`` are the command's own
+    ``--timestamp`` and ``--frame``.
+    """
+
+    density: DensityVolume
+    brightness_cfg: BrightnessConfig
+    category: str
+    camera: CameraConfig
+    output_cfg: OutputConfig
+    timestamp: str | None
+    solution_frame: SolutionFrame
+    timestamp_override: str | None
+    frame_override: str | None
+    build_prov: dict[str, Any] | None
+    input_cfg: InputConfig | None
+    grid_cfg: GridConfig | None
+    field: SampledField | None
+    timings: dict[str, float]
+    stage: str = "brightness"
+
+    def render(
+        self, camera: CameraConfig, output_cfg: OutputConfig, *, show_progress: bool
+    ) -> _Rendered:
+        start = time.perf_counter()
+        punch: PunchL3Result | None = None
+        if self.brightness_cfg.punch_l3:
+            assert self.timestamp is not None  # the Earth observer gate needs the epoch
+            punch = pipeline.render_punch_l3(
+                self.density,
+                self.brightness_cfg,
+                camera,
+                timestamp=self.timestamp,
+                frame=self.solution_frame,
+                category=self.category,
+                show_progress=show_progress,
+            )
+            result = punch.full
+        else:
+            result = pipeline.render_brightness(
+                self.density,
+                self.brightness_cfg,
+                camera,
+                category=self.category,
+                show_progress=show_progress,
+            )
+        seconds = time.perf_counter() - start
+
+        if self.build_prov is not None:
+            provenance = pipeline.volume_brightness_provenance(
+                self.build_prov,
+                self.brightness_cfg,
+                camera,
+                output_cfg,
+                result,
+                timestamp_override=self.timestamp_override,
+                frame_override=self.frame_override,
+            )
+        else:
+            assert self.input_cfg is not None and self.grid_cfg is not None  # set for raw input
+            provenance = pipeline.brightness_provenance(
+                self.input_cfg,
+                self.grid_cfg,
+                self.brightness_cfg,
+                camera,
+                output_cfg,
+                result,
+                field=self.field,
+            )
+        if result.unit == "MSB":
+            provenance["brightness"]["mean_molecular_weight"] = self.density.mean_molecular_weight
+        if punch is not None:
+            provenance["punch_l3"] = punch.to_provenance()
+        try:
+            written = write_brightness(
+                result, self.brightness_cfg, output_cfg, provenance, punch=punch
+            )
+        except ImportError as error:
+            raise click.ClickException(str(error)) from error
+        written += export_brightness(result, output_cfg, provenance, punch=punch)
+        return _Rendered(written, provenance, seconds)
+
+    def image_paths(self, output_cfg: OutputConfig) -> list[Path]:
+        return [output_cfg.path]
+
+
+def _prepare_brightness(
+    input_path: Path,
+    output_path: Path,
+    kw: dict[str, Any],
+    *,
+    workers: int | None,
+    show_progress: bool,
+    default_dimension: int = _WL_DEFAULT_DIMENSION,
+) -> _BrightnessJob:
+    """Load or build the electron density and resolve the ``wl`` configs and the start camera."""
+    kw["input_path"] = input_path
+    from_volume = zipfile.is_zipfile(input_path)
+    if not from_volume:
+        _apply_icarus_run(kw)
+    _punch_l3_gate(kw)
+    output_cfg = _output_config(kw, output_path)
+    # For a raw solution the --observer and FITS timestamp gates fire here, before the expensive
+    # resample; a volume artifact may carry the epoch itself, so its gates wait for the fast
+    # load below.
+    if not from_volume:
+        _observer_gate(kw, kw.get("timestamp"))
+        _projection_gate(_camera_fields(kw, default_dimension), _solution_category(input_path, kw))
+        if "fits" in output_cfg.export_formats and kw.get("timestamp") is None:
+            raise click.ClickException(
+                "--export fits needs a timestamp for DATE-OBS and the observer ephemeris; "
+                "pass --timestamp"
+            )
+        _frame_gate(_solution_frame(kw), _frame_consumers(kw, output_cfg))
+
+    print_step(f"Rendering white-light corona from [bold]{input_path.name}[/bold]")
+    start = time.perf_counter()
+    build_prov: dict[str, Any] | None = None
+    input_cfg: InputConfig | None = None
+    grid_cfg: GridConfig | None = None
+    field: SampledField | None = None
+    if from_volume:
+        rejected = [key for key in _INGEST_ONLY_KEYS if kw.get(key) is not None]
+        if rejected:
+            flags = ", ".join("--" + key.replace("_", "-") for key in rejected)
+            raise click.ClickException(
+                f"{flags}: these flags apply only when INPUT is a raw solution; a volume "
+                "artifact carries its own field grid and metadata"
+            )
+        try:
+            _volume, density, build_prov = pipeline.load_volume(input_path)
+        except ValueError as error:
+            raise click.ClickException(str(error)) from error
+        if density is None:
+            raise click.ClickException(
+                "this volume artifact carries no electron density; rebuild it with "
+                "`qorona build` from a solution that provides density (e.g. COCONUT 'rho'), "
+                "or pass the solution itself"
+            )
+    else:
+        input_cfg = _input_config(kw)
+        grid_cfg = _grid_config(kw)
+        field = pipeline.build_field(input_cfg, grid_cfg, show_progress=show_progress)
+        density = field.density
+        if density is None:
+            raise click.ClickException(
+                "the white-light / pB product needs an electron density, but this solution "
+                "carries none; read a solution that provides density (e.g. COCONUT 'rho')"
+            )
+    field_time = time.perf_counter() - start
+
+    resolved_timestamp = kw.get("timestamp") or (
+        (build_prov or {}).get("input", {}).get("timestamp")
+    )
+    if "fits" in output_cfg.export_formats and not resolved_timestamp:
+        raise click.ClickException(
+            "--export fits needs a timestamp for DATE-OBS and the observer ephemeris; "
+            "pass --timestamp (or bake the volume with one)"
+        )
+    declared_frame = (
+        _declared_frame(kw.get("frame"), build_prov, kw.get("timestamp"))
+        if from_volume
+        else _solution_frame(kw)
+    )
+    if from_volume:
+        _frame_gate(declared_frame, _frame_consumers(kw, output_cfg))
+    # The input's model and solution category drive the edge defaults: a volume renders as built
+    # (its recorded category, old volumes defaulting to corona), a raw solution goes through the
+    # registry. The coronal orthographic wl frame keeps its wider constant FOV (resolved below).
+    model = _input_model(from_volume, input_path, build_prov, kw.get("model"))
+    category = (
+        (build_prov or {}).get("input", {}).get("category", "corona")
+        if from_volume
+        else category_of(model)
+    )
+    camera_cfg = _camera_config(
+        kw,
+        category=category,
+        default_dimension=default_dimension,
+        timestamp=resolved_timestamp,
+        frame=declared_frame,
+    )
+
+    if kw.get("vignette") is None and model == "coconut":
+        # Model-aware default: the self-calibrating adaptive channel for COCONUT input. The
+        # schema's newkirk default stands for every other input, heliospheric ones included.
+        kw["vignette"] = "adaptive"
+    brightness_cfg = _brightness_config(kw, workers)
+
+    # Pre-resolve the shell-dependent camera / brightness sentinels off the density's shell, so the
+    # render and its provenance / stamp read the resolved numbers; the pipeline's own resolution
+    # then no-ops.
+    inner, outer = float(density.grid.radii[0]), float(density.grid.radii[-1])
+    camera_cfg = _resolved_camera(camera_cfg, category, inner, outer, coronal_fov=_WL_DEFAULT_FOV)
+    brightness_cfg = pipeline.resolve_brightness(brightness_cfg, category, camera_cfg, inner, outer)
+    return _BrightnessJob(
+        density=density,
+        brightness_cfg=brightness_cfg,
+        category=category,
+        camera=camera_cfg,
+        output_cfg=output_cfg,
+        timestamp=resolved_timestamp,
+        solution_frame=declared_frame,
+        timestamp_override=kw.get("timestamp"),
+        frame_override=kw.get("frame"),
+        build_prov=build_prov,
+        input_cfg=input_cfg,
+        grid_cfg=grid_cfg,
+        field=field,
+        timings={"field": field_time},
+    )
+
+
+@dataclass
+class _EuvJob:
+    """The ``euv`` product: the plasma volume, the EUV settings and the start camera.
+
+    The first frame sets the display range of each channel, and every later frame keeps it, so
+    the frames of one job share one display.
+    """
+
+    plasma: PlasmaVolume
+    euv_cfg: EuvConfig
+    input_cfg: InputConfig
+    grid_cfg: GridConfig
+    camera: CameraConfig
+    output_cfg: OutputConfig
+    timings: dict[str, float]
+    stage: str = "euv"
+    display_ranges: dict[str, tuple[float, float]] | None = None
+
+    def render(
+        self, camera: CameraConfig, output_cfg: OutputConfig, *, show_progress: bool
+    ) -> _Rendered:
+        start = time.perf_counter()
+        result = pipeline.render_euv(self.plasma, self.euv_cfg, camera, show_progress=show_progress)
+        seconds = time.perf_counter() - start
+        if self.display_ranges is None:
+            self.display_ranges = {
+                name: euv_display_range(frame, result.tables[name].channel, self.euv_cfg)
+                for name, frame in result.frames.items()
+            }
+        provenance = pipeline.euv_provenance(
+            self.input_cfg, self.grid_cfg, self.euv_cfg, camera, output_cfg, result
+        )
+        written = write_euv(
+            result, self.euv_cfg, output_cfg, provenance, display_ranges=self.display_ranges
+        )
+        written += export_euv(result, output_cfg, provenance)
+        return _Rendered(written, provenance, seconds)
+
+    def image_paths(self, output_cfg: OutputConfig) -> list[Path]:
+        return list(euv_paths(output_cfg, self.euv_cfg.channels).values())
+
+
+def _prepare_euv(
+    input_path: Path,
+    output_path: Path,
+    kw: dict[str, Any],
+    *,
+    workers: int | None,
+    show_progress: bool,
+    default_dimension: int = EUV_DEFAULT_DIMENSION,
+) -> _EuvJob:
+    """Build the plasma volume and resolve the ``euv`` configs and the start camera."""
+    kw["input_path"] = input_path
+    if zipfile.is_zipfile(input_path):
+        raise click.ClickException(
+            "euv reads a raw solution: it needs the temperature, which a .qor volume does not hold"
+        )
+    euv_cfg = _euv_config(kw, workers)
+    output_cfg = _output_config(kw, output_path)
+    if _solution_category(input_path, kw) == "heliosphere":
+        raise click.ClickException(
+            "euv needs a coronal solution; a heliospheric solution starts far above the EUV corona"
+        )
+    channel = CHANNELS[euv_cfg.channels[0]]
+    pointing = ("observer", "longitude", "latitude", "observer_distance")
+    if kw.get("timestamp") and all(kw.get(key) is None for key in pointing):
+        kw["observer"] = channel.observer
+    if kw.get("instrument") is None and kw.get("fov_deg") is None:
+        kw["fov_deg"] = CAMERA_INSTRUMENTS[channel.frame].fov_deg
+    kw["projection"] = "perspective"
+    if "fits" in output_cfg.export_formats and kw.get("timestamp") is None:
+        raise click.ClickException(
+            "--export fits needs a timestamp for DATE-OBS and the observer ephemeris; "
+            "pass --timestamp"
+        )
+    frame = _solution_frame(kw)
+    _frame_gate(frame, _frame_consumers(kw, output_cfg))
+    camera_cfg = _camera_config(
+        kw,
+        category="corona",
+        default_dimension=default_dimension,
+        timestamp=kw.get("timestamp"),
+        frame=frame,
+    )
+
+    names = ", ".join(euv_cfg.channels)
+    print_step(f"Rendering synthetic EUV ({names}) from [bold]{input_path.name}[/bold]")
+    timings: dict[str, float] = {}
+    start = time.perf_counter()
+    input_cfg = _input_config(kw)
+    try:
+        plasma, grid_cfg = pipeline.build_plasma(
+            input_cfg,
+            _plasma_grid_config(kw),
+            euv_cfg=euv_cfg,
+            field_radius=pipeline.euv_field_radius(camera_cfg, euv_cfg),
+            show_progress=show_progress,
+            timings=timings,
+        )
+        inner, outer = float(plasma.grid.radii[0]), float(plasma.grid.radii[-1])
+        camera_cfg = pipeline.resolve_euv_camera(camera_cfg, euv_cfg, inner, outer)
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
+    timings["field"] = time.perf_counter() - start
+    return _EuvJob(
+        plasma=plasma,
+        euv_cfg=euv_cfg,
+        input_cfg=input_cfg,
+        grid_cfg=grid_cfg,
+        camera=camera_cfg,
+        output_cfg=output_cfg,
+        timings=timings,
+    )
+
+
+def _render_once(job: _ProductJob, *, show_progress: bool, header: str) -> None:
+    """Render the job's start camera, write its images and print the summary."""
+    rendered = job.render(job.camera, job.output_cfg, show_progress=show_progress)
+    print_success(f"Wrote [bold]{rendered.written[0]}[/bold]")
+    _print_summary(
+        rendered.provenance,
+        {**job.timings, job.stage: rendered.seconds},
+        written=rendered.written,
+        header=header,
+    )
+
+
 # --- The command group -------------------------------------------------------------------------
 
 
@@ -1926,7 +2556,8 @@ def main() -> None:
     number of viewpoints cheaply with `render`; `run` does both in one shot, `qmap` slices a
     fixed-radius Q⊥ shell, `fieldlines` draws the field-line view, `export-lines` serialises traced
     lines to SunJSON for JHelioviewer, `wl` renders the white-light and polarized brightness, `euv`
-    renders synthetic EUV images in instrument units, and `info` inspects a file.
+    renders synthetic EUV images in instrument units, `rotate` makes a 360° movie of the `render`,
+    `wl` or `euv` image, and `info` inspects a file.
     """
     # Silence numba CUDA low-occupancy warnings from the one-seed warm-up and partial final chunks.
     try:
@@ -2019,27 +2650,10 @@ def build(
     callback=_writable_output,
     help="Destination image (.png).",
 )
-@option(
-    "--timestamp",
-    default=None,
-    callback=_valid_timestamp,
-    section="Input",
-    advanced=True,
-    help="Override the volume's timestamp for the stamp (re-derives CR/JD).",
-)
-@option(
-    "--frame",
-    type=_FRAME_CHOICES,
-    default=None,
-    callback=_canonical_frame,
-    section="Input",
-    advanced=True,
-    help="Declare or override the volume's solution frame: carrington or stonyhurst (heeq "
-    "accepted).",
-)
+@_volume_override_options
 @_camera_options()
 @_weighting_options
-@_render_options
+@_render_options()
 @_render_precision_option
 @_output_options
 @_workers_option
@@ -2063,60 +2677,10 @@ def render(
     the reference CPU path).
     """
     kw["device"] = device
-    show_progress = not quiet
-    weighting_cfg = _weighting_config(kw)
-    render_cfg = _render_config(kw, workers)
-    output_cfg = _output_config(kw, output_path)
-
-    print_step(f"Loading volume [bold]{volume_path.name}[/bold]")
-    try:
-        volume, density, build_prov = pipeline.load_volume(volume_path)
-    except ValueError as error:
-        raise click.ClickException(str(error)) from error
-    resolved_timestamp = timestamp or build_prov.get("input", {}).get("timestamp")
-    if "fits" in output_cfg.export_formats and not resolved_timestamp:
-        raise click.ClickException(
-            "--export fits needs a timestamp for DATE-OBS and the observer ephemeris; "
-            "pass --timestamp (or bake the volume with one)"
-        )
-    declared_frame = _declared_frame(frame, build_prov, timestamp)
-    _frame_gate(declared_frame, _frame_consumers(kw, output_cfg))
-    # The volume renders as built, so the category is the one recorded in its provenance (old
-    # volumes default to corona).
-    category = build_prov.get("input", {}).get("category", "corona")
-    camera_cfg = _camera_config(
-        kw, category=category, timestamp=resolved_timestamp, frame=declared_frame
+    job = _prepare_render(
+        volume_path, output_path, kw, timestamp=timestamp, frame=frame, workers=workers
     )
-    # Pre-resolve the shell-dependent sentinels at the edge so provenance and the stamp spell the
-    # resolved numbers; the pipeline's own resolution then no-ops.
-    inner, outer = float(volume.grid.radii[0]), float(volume.grid.radii[-1])
-    camera_cfg = _resolved_camera(camera_cfg, category, inner, outer)
-    render_cfg = pipeline.resolve_render(render_cfg, category, camera_cfg, inner, outer)
-    start = time.perf_counter()
-    result = pipeline.render_volume(
-        volume,
-        camera_cfg,
-        weighting_cfg,
-        render_cfg,
-        category=category,
-        density=density,
-        show_progress=show_progress,
-    )
-    render_time = time.perf_counter() - start
-
-    provenance = pipeline.render_provenance(
-        build_prov,
-        camera_cfg,
-        weighting_cfg,
-        render_cfg,
-        output_cfg,
-        result,
-        timestamp_override=timestamp,
-        frame_override=frame,
-    )
-    written = write_outputs(result, output_cfg, provenance)
-    print_success(f"Wrote [bold]{output_path}[/bold]")
-    _print_summary(provenance, {"render": render_time}, written=written, header="render")
+    _render_once(job, show_progress=not quiet, header="render")
 
 
 @main.command()
@@ -2228,7 +2792,7 @@ def qmap(volume_path: Path, output_path: Path, quiet: bool, **kw: Any) -> None:
 @_cache_options
 @_camera_options()
 @_weighting_options
-@_render_options
+@_render_options()
 @_output_options
 @_workers_option
 @_device_option
@@ -2592,6 +3156,8 @@ _INGEST_ONLY_KEYS = (
 @_composition_option
 @_grid_options
 @_brightness_options
+@_brightness_export_option
+@_punch_l3_option
 @_camera_options(_WL_DEFAULT_DIMENSION, _WL_DEFAULT_FOV, instrument_in_short_help=True)
 @_annotate_options
 @_workers_option
@@ -2614,157 +3180,11 @@ def wl(input_path: Path, output_path: Path, workers: int | None, quiet: bool, **
     ``--punch-l3`` applies the PUNCH Level 3 background treatment to a PUNCH instrument frame
     seen from Earth, and shows it with the PUNCH quicklook display.
     """
-    kw["input_path"] = input_path
     show_progress = not quiet
-    from_volume = zipfile.is_zipfile(input_path)
-    if not from_volume:
-        _apply_icarus_run(kw)
-    _punch_l3_gate(kw)
-    output_cfg = _output_config(kw, output_path)
-    # For a raw solution the --observer and FITS timestamp gates fire here, before the expensive
-    # resample; a volume artifact may carry the epoch itself, so its gates wait for the fast
-    # load below.
-    if not from_volume:
-        _observer_gate(kw, kw.get("timestamp"))
-        _projection_gate(
-            _camera_fields(kw, _WL_DEFAULT_DIMENSION), _solution_category(input_path, kw)
-        )
-        if "fits" in output_cfg.export_formats and kw.get("timestamp") is None:
-            raise click.ClickException(
-                "--export fits needs a timestamp for DATE-OBS and the observer ephemeris; "
-                "pass --timestamp"
-            )
-        _frame_gate(_solution_frame(kw), _frame_consumers(kw, output_cfg))
-
-    print_step(f"Rendering white-light corona from [bold]{input_path.name}[/bold]")
-    start = time.perf_counter()
-    build_prov: dict[str, Any] | None = None
-    if from_volume:
-        rejected = [key for key in _INGEST_ONLY_KEYS if kw.get(key) is not None]
-        if rejected:
-            flags = ", ".join("--" + key.replace("_", "-") for key in rejected)
-            raise click.ClickException(
-                f"{flags}: these flags apply only when INPUT is a raw solution; a volume "
-                "artifact carries its own field grid and metadata"
-            )
-        try:
-            _volume, density, build_prov = pipeline.load_volume(input_path)
-        except ValueError as error:
-            raise click.ClickException(str(error)) from error
-        if density is None:
-            raise click.ClickException(
-                "this volume artifact carries no electron density; rebuild it with "
-                "`qorona build` from a solution that provides density (e.g. COCONUT 'rho'), "
-                "or pass the solution itself"
-            )
-    else:
-        input_cfg = _input_config(kw)
-        grid_cfg = _grid_config(kw)
-        field = pipeline.build_field(input_cfg, grid_cfg, show_progress=show_progress)
-        density = field.density
-        if density is None:
-            raise click.ClickException(
-                "the white-light / pB product needs an electron density, but this solution "
-                "carries none; read a solution that provides density (e.g. COCONUT 'rho')"
-            )
-    field_time = time.perf_counter() - start
-
-    resolved_timestamp = kw.get("timestamp") or (
-        (build_prov or {}).get("input", {}).get("timestamp")
+    job = _prepare_brightness(
+        input_path, output_path, kw, workers=workers, show_progress=show_progress
     )
-    if "fits" in output_cfg.export_formats and not resolved_timestamp:
-        raise click.ClickException(
-            "--export fits needs a timestamp for DATE-OBS and the observer ephemeris; "
-            "pass --timestamp (or bake the volume with one)"
-        )
-    declared_frame = (
-        _declared_frame(kw.get("frame"), build_prov, kw.get("timestamp"))
-        if from_volume
-        else _solution_frame(kw)
-    )
-    if from_volume:
-        _frame_gate(declared_frame, _frame_consumers(kw, output_cfg))
-    # The input's model and solution category drive the edge defaults: a volume renders as built
-    # (its recorded category, old volumes defaulting to corona), a raw solution goes through the
-    # registry. The coronal orthographic wl frame keeps its wider constant FOV (resolved below).
-    model = _input_model(from_volume, input_path, build_prov, kw.get("model"))
-    category = (
-        (build_prov or {}).get("input", {}).get("category", "corona")
-        if from_volume
-        else category_of(model)
-    )
-    camera_cfg = _camera_config(
-        kw,
-        category=category,
-        default_dimension=_WL_DEFAULT_DIMENSION,
-        timestamp=resolved_timestamp,
-        frame=declared_frame,
-    )
-
-    if kw.get("vignette") is None and model == "coconut":
-        # Model-aware default: the self-calibrating adaptive channel for COCONUT input. The
-        # schema's newkirk default stands for every other input, heliospheric ones included.
-        kw["vignette"] = "adaptive"
-    brightness_cfg = _brightness_config(kw, workers)
-
-    # Pre-resolve the shell-dependent camera / brightness sentinels off the density's shell, so the
-    # render and its provenance / stamp read the resolved numbers; the pipeline's own resolution
-    # then no-ops.
-    inner, outer = float(density.grid.radii[0]), float(density.grid.radii[-1])
-    camera_cfg = _resolved_camera(camera_cfg, category, inner, outer, coronal_fov=_WL_DEFAULT_FOV)
-    brightness_cfg = pipeline.resolve_brightness(brightness_cfg, category, camera_cfg, inner, outer)
-
-    render_start = time.perf_counter()
-    punch: PunchL3Result | None = None
-    if brightness_cfg.punch_l3:
-        assert resolved_timestamp is not None  # the Earth observer gate needs the epoch
-        punch = pipeline.render_punch_l3(
-            density,
-            brightness_cfg,
-            camera_cfg,
-            timestamp=resolved_timestamp,
-            frame=declared_frame,
-            category=category,
-            show_progress=show_progress,
-        )
-        result = punch.full
-    else:
-        result = pipeline.render_brightness(
-            density, brightness_cfg, camera_cfg, category=category, show_progress=show_progress
-        )
-    render_time = time.perf_counter() - render_start
-
-    if from_volume:
-        assert build_prov is not None  # set with the volume load above
-        provenance = pipeline.volume_brightness_provenance(
-            build_prov,
-            brightness_cfg,
-            camera_cfg,
-            output_cfg,
-            result,
-            timestamp_override=kw.get("timestamp"),
-            frame_override=kw.get("frame"),
-        )
-    else:
-        provenance = pipeline.brightness_provenance(
-            input_cfg, grid_cfg, brightness_cfg, camera_cfg, output_cfg, result, field=field
-        )
-    if result.unit == "MSB":
-        provenance["brightness"]["mean_molecular_weight"] = density.mean_molecular_weight
-    if punch is not None:
-        provenance["punch_l3"] = punch.to_provenance()
-    try:
-        written = write_brightness(result, brightness_cfg, output_cfg, provenance, punch=punch)
-    except ImportError as error:
-        raise click.ClickException(str(error)) from error
-    written += export_brightness(result, output_cfg, provenance, punch=punch)
-    print_success(f"Wrote [bold]{output_path}[/bold]")
-    _print_summary(
-        provenance,
-        {"field": field_time, "brightness": render_time},
-        written=written,
-        header="wl",
-    )
+    _render_once(job, show_progress=show_progress, header="wl")
 
 
 @main.command()
@@ -2779,6 +3199,7 @@ def wl(input_path: Path, output_path: Path, workers: int | None, quiet: bool, **
     help="Destination image (.png); several channels write one image each, <stem>_<channel>.png.",
 )
 @_euv_options
+@_euv_export_option
 @_input_options
 @_composition_option
 @_plasma_grid_options
@@ -2800,71 +3221,195 @@ def euv(input_path: Path, output_path: Path, workers: int | None, quiet: bool, *
     that includes the transition region needs the run's broadening temperature
     (--tr-temperature).
     """
-    kw["input_path"] = input_path
     show_progress = not quiet
-    if zipfile.is_zipfile(input_path):
-        raise click.ClickException(
-            "euv reads a raw solution: it needs the temperature, which a .qor volume does not hold"
-        )
-    euv_cfg = _euv_config(kw, workers)
-    output_cfg = _output_config(kw, output_path)
-    if _solution_category(input_path, kw) == "heliosphere":
-        raise click.ClickException(
-            "euv needs a coronal solution; a heliospheric solution starts far above the EUV corona"
-        )
-    channel = CHANNELS[euv_cfg.channels[0]]
-    pointing = ("observer", "longitude", "latitude", "observer_distance")
-    if kw.get("timestamp") and all(kw.get(key) is None for key in pointing):
-        kw["observer"] = channel.observer
-    if kw.get("instrument") is None and kw.get("fov_deg") is None:
-        kw["fov_deg"] = CAMERA_INSTRUMENTS[channel.frame].fov_deg
-    kw["projection"] = "perspective"
-    if "fits" in output_cfg.export_formats and kw.get("timestamp") is None:
-        raise click.ClickException(
-            "--export fits needs a timestamp for DATE-OBS and the observer ephemeris; "
-            "pass --timestamp"
-        )
-    frame = _solution_frame(kw)
-    _frame_gate(frame, _frame_consumers(kw, output_cfg))
-    camera_cfg = _camera_config(
+    job = _prepare_euv(input_path, output_path, kw, workers=workers, show_progress=show_progress)
+    _render_once(job, show_progress=show_progress, header="euv")
+
+
+# --- The rotate command ------------------------------------------------------------------------
+
+
+@contextmanager
+def _frames_directory(movie_cfg: MovieConfig) -> Iterator[Path]:
+    """Yield the directory of the PNG frames: ``--keep-frames``, else a temporary directory that
+    is deleted after the movie is written."""
+    if movie_cfg.keep_frames is not None:
+        yield movie_cfg.keep_frames
+        return
+    with tempfile.TemporaryDirectory(prefix="qorona-frames-") as name:
+        yield Path(name)
+
+
+def _rotate(job: _ProductJob, movie_cfg: MovieConfig, *, show_progress: bool, header: str) -> None:
+    """Render the job's camera at each longitude of the turn, encode the movies, print the summary.
+
+    Each frame changes only the camera longitude (:meth:`~qorona.config.MovieConfig.longitudes`).
+    A frame writes one image for each movie (one for each EUV channel), and the images of each
+    movie are encoded in frame order. A warning that each frame raises again prints once.
+    """
+    longitudes = movie_cfg.longitudes(job.camera.longitude)
+    movies = job.image_paths(replace(job.output_cfg, path=movie_cfg.path))
+    frames: list[list[Path]] = [[] for _ in movies]
+    first: _Rendered | None = None
+    render_seconds = 0.0
+    with _frames_directory(movie_cfg) as directory:
+        bar = progress_bar("Frames", len(longitudes), enabled=show_progress)
+        with warnings_once(), bar as tick:
+            for index, longitude in enumerate(longitudes):
+                image_path = directory / f"{movie_cfg.path.stem}_{index:04d}.png"
+                output_cfg = replace(job.output_cfg, path=image_path)
+                camera = replace(job.camera, longitude=longitude)
+                rendered = job.render(camera, output_cfg, show_progress=False)
+                if first is None:
+                    first = rendered
+                render_seconds += rendered.seconds
+                for images, image in zip(frames, job.image_paths(output_cfg), strict=True):
+                    images.append(image)
+                tick(index + 1)
+        encode_start = time.perf_counter()
+        with status("Encoding the movie", enabled=show_progress):
+            for images, movie in zip(frames, movies, strict=True):
+                try:
+                    write_movie(images, movie, movie_cfg.fps)
+                except (RuntimeError, ImportError) as error:
+                    raise click.ClickException(str(error)) from error
+        encode_seconds = time.perf_counter() - encode_start
+    assert first is not None  # a movie has at least two frames
+    print_success(f"Wrote [bold]{movies[0]}[/bold]")
+    movie_prov = {
+        **movie_cfg.to_provenance(),
+        "seconds_per_frame": render_seconds / len(longitudes),
+    }
+    _print_summary(
+        {**first.provenance, "movie": movie_prov},
+        {**job.timings, job.stage: render_seconds, "movie": encode_seconds},
+        written=movies,
+        header=header,
+    )
+
+
+@main.group(cls=QoronaGroup)
+def rotate() -> None:
+    """Make a 360° movie of an image product while the camera turns in longitude.
+
+    `rotate q` turns the Q⊥ render of a built volume, `rotate wl` the white-light / pB render, and
+    `rotate euv` the synthetic EUV images. Each subcommand reads the input of `render`, `wl` or
+    `euv` once and takes its options, except the data exports and the PUNCH Level 3 treatment. The
+    camera flags set the first frame. Each later frame decreases the camera longitude by 360/N
+    degrees, the direction in which the Sun turns under a fixed observer. The movie is an .mp4
+    (written by ffmpeg) or a .gif.
+    """
+
+
+@rotate.command("q")
+@click.argument("volume_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@_movie_output_option
+@_volume_override_options
+@_camera_options(_MOVIE_DEFAULT_DIMENSION)
+@_weighting_options
+@_render_options(_MOVIE_OCCULT)
+@_render_precision_option
+@_annotate_options
+@_movie_options
+@_workers_option
+@_device_option
+@_quiet_option
+def rotate_q(
+    volume_path: Path,
+    output_path: Path,
+    timestamp: str | None,
+    frame: str | None,
+    workers: int | None,
+    device: str | None,
+    quiet: bool,
+    **kw: Any,
+) -> None:
+    """Make a 360° movie of the Q⊥ render of a built volume (the `render` product).
+
+    The movie shows the composite view by default: the eclipse view with the disk filled by the
+    near-limb view. `--occult eclipse` gives the eclipse view.
+    """
+    kw["device"] = device
+    if kw.get("occult") is None:
+        kw["occult"] = _MOVIE_OCCULT
+    movie_cfg = _movie_config(kw, output_path)
+    job = _prepare_render(
+        volume_path,
+        output_path,
         kw,
-        category="corona",
-        default_dimension=EUV_DEFAULT_DIMENSION,
-        timestamp=kw.get("timestamp"),
+        timestamp=timestamp,
         frame=frame,
+        workers=workers,
+        default_dimension=_MOVIE_DEFAULT_DIMENSION,
     )
+    _rotate(job, movie_cfg, show_progress=not quiet, header="rotate q")
 
-    names = ", ".join(euv_cfg.channels)
-    print_step(f"Rendering synthetic EUV ({names}) from [bold]{input_path.name}[/bold]")
-    timings: dict[str, float] = {}
-    start = time.perf_counter()
-    input_cfg = _input_config(kw)
-    try:
-        plasma, grid_cfg = pipeline.build_plasma(
-            input_cfg,
-            _plasma_grid_config(kw),
-            euv_cfg=euv_cfg,
-            field_radius=pipeline.euv_field_radius(camera_cfg, euv_cfg),
-            show_progress=show_progress,
-            timings=timings,
-        )
-        inner, outer = float(plasma.grid.radii[0]), float(plasma.grid.radii[-1])
-        camera_cfg = pipeline.resolve_euv_camera(camera_cfg, euv_cfg, inner, outer)
-    except ValueError as error:
-        raise click.ClickException(str(error)) from error
-    timings["field"] = time.perf_counter() - start
 
-    start = time.perf_counter()
-    result = pipeline.render_euv(plasma, euv_cfg, camera_cfg, show_progress=show_progress)
-    timings["euv"] = time.perf_counter() - start
+@rotate.command("wl")
+@click.argument("input_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@_movie_output_option
+@_input_options
+@_icarus_options
+@_composition_option
+@_grid_options
+@_brightness_options
+@_camera_options(_MOVIE_DEFAULT_DIMENSION, _WL_DEFAULT_FOV, instrument_in_short_help=True)
+@_annotate_options
+@_movie_options
+@_workers_option
+@_quiet_option
+def rotate_wl(
+    input_path: Path, output_path: Path, workers: int | None, quiet: bool, **kw: Any
+) -> None:
+    """Make a 360° movie of the white-light / pB render (the `wl` product).
 
-    provenance = pipeline.euv_provenance(
-        input_cfg, grid_cfg, euv_cfg, camera_cfg, output_cfg, result
+    INPUT is a raw solution or a built .qor volume, as for `wl`.
+    """
+    movie_cfg = _movie_config(kw, output_path)
+    show_progress = not quiet
+    job = _prepare_brightness(
+        input_path,
+        output_path,
+        kw,
+        workers=workers,
+        show_progress=show_progress,
+        default_dimension=_MOVIE_DEFAULT_DIMENSION,
     )
-    written = write_euv(result, euv_cfg, output_cfg, provenance)
-    written += export_euv(result, output_cfg, provenance)
-    print_success(f"Wrote [bold]{written[0]}[/bold]")
-    _print_summary(provenance, timings, written=written, header="euv")
+    _rotate(job, movie_cfg, show_progress=show_progress, header="rotate wl")
+
+
+@rotate.command("euv")
+@click.argument("input_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@_movie_output_option
+@_euv_options
+@_input_options
+@_composition_option
+@_plasma_grid_options
+@_camera_options(_MOVIE_DEFAULT_DIMENSION, instrument_in_short_help=True, perspective_only=True)
+@_annotate_options
+@_movie_options
+@_workers_option
+@_quiet_option
+def rotate_euv(
+    input_path: Path, output_path: Path, workers: int | None, quiet: bool, **kw: Any
+) -> None:
+    """Make a 360° movie of the synthetic EUV images (the `euv` product).
+
+    INPUT is a raw coronal solution, as for `euv`. Several channels write one movie each,
+    <stem>_<channel>.<ext>. With `--range auto`, the first frame sets the display range of each
+    channel for the whole movie.
+    """
+    movie_cfg = _movie_config(kw, output_path)
+    show_progress = not quiet
+    job = _prepare_euv(
+        input_path,
+        output_path,
+        kw,
+        workers=workers,
+        show_progress=show_progress,
+        default_dimension=_MOVIE_DEFAULT_DIMENSION,
+    )
+    _rotate(job, movie_cfg, show_progress=show_progress, header="rotate euv")
 
 
 # --- The end-of-run summary --------------------------------------------------------------------
@@ -2880,6 +3425,7 @@ _TOP_LEVEL_TIMINGS = (
     "brightness",
     "qmap",
     "euv",
+    "movie",
 )
 
 
@@ -3113,6 +3659,20 @@ def _qmap_line(prov: dict[str, Any], timings: dict[str, float]) -> str:
     return " · ".join(parts)
 
 
+def _movie_line(prov: dict[str, Any], timings: dict[str, float]) -> str:
+    """The summary's Movie row: frames, step, frame rate, duration, format and frame time."""
+    mov = prov["movie"]
+    parts = [
+        f"{mov['frames']} frames, {float(mov['step_deg']):g}° apart",
+        f"{float(mov['fps']):g} fps · {float(mov['duration_s']):.1f} s",
+        str(mov["format"]),
+        f"{float(mov['seconds_per_frame']):.1f} s per frame",
+    ]
+    if "movie" in timings:
+        parts.append(f"encode {timings['movie']:.1f} s")
+    return " · ".join(parts)
+
+
 def _output_line(written: list[Path] | None, volume_path: Path | None) -> str:
     if volume_path is not None:
         return f"wrote {volume_path.name}"
@@ -3166,6 +3726,8 @@ def _print_summary(
         table.add_row("Plasma", _plasma_line(provenance, timings))
     if "euv" in provenance:
         table.add_row("EUV", _euv_line(provenance, timings))
+    if "movie" in provenance:
+        table.add_row("Movie", _movie_line(provenance, timings))
     table.add_row("Output", _output_line(written, volume_path))
 
     # The footer total sums the top-level stages only; the sub-stage entries (read/resample within

@@ -113,6 +113,30 @@ def print_success(message: str) -> None:
     console.print(f"[green]✓[/green] {message}")
 
 
+#: The warnings already printed inside :func:`warnings_once`, or ``None`` outside it.
+_printed_warnings: set[str] | None = None
+
+
+@contextmanager
+def warnings_once() -> Iterator[None]:
+    """Print each distinct warning once inside the block.
+
+    For a loop that repeats one step, such as the frames of a movie: a warning that each pass
+    raises again prints only on the first pass.
+    """
+    global _printed_warnings
+    outer = _printed_warnings
+    _printed_warnings = set()
+    try:
+        yield
+    finally:
+        _printed_warnings = outer
+
+
 def print_warning(message: str) -> None:
-    """Print a warning message."""
+    """Print a warning message (once per distinct message inside :func:`warnings_once`)."""
+    if _printed_warnings is not None:
+        if message in _printed_warnings:
+            return
+        _printed_warnings.add(message)
     console.print(f"[yellow]![/yellow] {message}")

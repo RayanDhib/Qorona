@@ -61,6 +61,8 @@ EXPORT_FORMATS = ("npz", "fits", "sunjson")
 RENDER_EXPORT_FORMATS = ("fits",)
 QMAP_EXPORT_FORMATS = ("npz",)
 FIELDLINES_EXPORT_FORMATS = ("sunjson",)
+#: The movie formats of ``qorona rotate``, by file suffix.
+MOVIE_FORMATS = ("mp4", "gif")
 
 #: File suffix per export format where it differs from the format name (SunJSON is a .json file).
 _EXPORT_SUFFIXES = {"sunjson": "json"}
@@ -1154,6 +1156,51 @@ class OutputConfig:
             "annotate_position": self.annotate_position,
             "annotate_content": self.annotate_content,
             "export_formats": list(self.export_formats),
+        }
+
+
+@dataclass(frozen=True)
+class MovieConfig:
+    """A rotation movie: the file, the frames of one turn, the frame rate, and the kept frames.
+
+    Frame ``k`` views the camera longitude ``start - k · 360/frames`` (mod 360), for ``k = 0`` to
+    ``frames - 1``. The longitude decreases, the direction in which the Sun turns under a fixed
+    observer. No frame sits at 360°, so the movie loops without a repeated frame. ``path`` is the
+    movie, a ``.mp4`` or a ``.gif`` (:data:`MOVIE_FORMATS`). ``keep_frames`` is a directory that
+    keeps the PNG frames; ``None`` writes them to a temporary directory.
+    """
+
+    path: Path
+    frames: int = 72
+    fps: float = 12.0
+    keep_frames: Path | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", Path(self.path))
+        if self.keep_frames is not None:
+            object.__setattr__(self, "keep_frames", Path(self.keep_frames))
+        _one_of(self.path.suffix.lower().lstrip("."), MOVIE_FORMATS, "movie format")
+        _require(self.frames >= 2, f"frames must be at least 2, got {self.frames}")
+        _require(self.fps > 0.0, f"fps must be positive, got {self.fps:g}")
+
+    @property
+    def step(self) -> float:
+        """The decrease of the camera longitude from one frame to the next, in degrees."""
+        return 360.0 / self.frames
+
+    def longitudes(self, start: float) -> list[float]:
+        """Return the camera longitude of each frame, in degrees in ``[0, 360)``."""
+        return [(start - index * self.step) % 360.0 for index in range(self.frames)]
+
+    def to_provenance(self) -> dict[str, object]:
+        return {
+            "path": str(self.path),
+            "format": self.path.suffix.lower().lstrip("."),
+            "frames": self.frames,
+            "step_deg": self.step,
+            "fps": self.fps,
+            "duration_s": self.frames / self.fps,
+            "keep_frames": None if self.keep_frames is None else str(self.keep_frames),
         }
 
 

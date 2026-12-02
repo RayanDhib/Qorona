@@ -1,5 +1,5 @@
-"""CLI smoke test: the build -> .qor -> render / wl spine runs end to end, the two-level help
-wiring holds, and a non-artifact is rejected with a clean error instead of a traceback.
+"""CLI smoke test: the build -> .qor -> render / wl / rotate spine runs end to end, the two-level
+help wiring holds, and a non-artifact is rejected with a clean error instead of a traceback.
 
 The numerical kernels have their own analytic tests; this guards the command wiring (argument
 parsing, help levels, config assembly, volume save/load, PNG output) they never touch. It runs on
@@ -12,7 +12,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 from click.testing import CliRunner
+from PIL import Image
 from test_readers import MINIMAL_CFMESH
 
 from qorona.cli.main import main
@@ -136,6 +138,43 @@ def test_cli_build_render_roundtrip(tmp_path: Path) -> None:
     )
     assert wl.exit_code == 0, wl.output
     assert wl_image.exists()
+
+    # The rotation movie (composite by default): frame k renders the start camera at the longitude
+    # 30 - k*90 (mod 360), through the same render step as `render`. Frame 1 (300°) pins the step
+    # and its sign, since 30 + 90 = 120 is frame 3; the two views differ on this volume, so a
+    # reversed step fails.
+    frames_dir = tmp_path / "frames"
+    view = ["--fov", "2.5", "--width", "32", "--height", "32", "--no-annotate", "--device", "cpu"]
+    movie = runner.invoke(
+        main,
+        [
+            "rotate",
+            "q",
+            str(volume),
+            "-o",
+            str(tmp_path / "mini.gif"),
+            "--frames",
+            "4",
+            "--longitude",
+            "30",
+            "--keep-frames",
+            str(frames_dir),
+            *view,
+            "--quiet",
+        ],
+    )
+    assert movie.exit_code == 0, movie.output
+    kept = sorted(frames_dir.glob("mini_*.png"))
+    assert len(kept) == 4
+    with Image.open(tmp_path / "mini.gif") as gif:
+        assert gif.n_frames >= 1  # Pillow merges identical consecutive frames
+    single = tmp_path / "lon300.png"
+    composite_at_300 = ["--longitude", "300", "--occult", "composite", *view, "--quiet"]
+    reference = runner.invoke(main, ["render", str(volume), "-o", str(single), *composite_at_300])
+    assert reference.exit_code == 0, reference.output
+    frame_1, frame_3, at_300 = (np.asarray(Image.open(path)) for path in (*kept[1::2], single))
+    assert np.array_equal(frame_1, at_300)
+    assert not np.array_equal(frame_1, frame_3)
 
     # A non-artifact (the mesh fed where a .qor is expected) is rejected as a clean ClickException,
     # not a traceback: SystemExit from click, with the loader's message reaching the user.

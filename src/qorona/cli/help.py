@@ -32,6 +32,7 @@ SECTION_ORDER = (
     "Brightness",
     "EUV",
     "Output",
+    "Movie",
     "Execution",
 )
 

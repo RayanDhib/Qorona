@@ -347,13 +347,19 @@ def euv_display_range(
 
 
 def write_euv(
-    result: EuvResult, euv_cfg: EuvConfig, output_cfg: OutputConfig, provenance: dict[str, Any]
+    result: EuvResult,
+    euv_cfg: EuvConfig,
+    output_cfg: OutputConfig,
+    provenance: dict[str, Any],
+    *,
+    display_ranges: dict[str, tuple[float, float]] | None = None,
 ) -> list[Path]:
     """Write one PNG per EUV channel, stamp it, and add its colour bar; return the paths written.
 
-    Each frame is shown as ``log₁₀`` of the channel unit on its display range
-    (:func:`euv_display_range`) in the channel's sunpy colour map, with a colour bar beside it
-    unless ``euv_cfg.colorbar`` is off. When ``"fits"`` is in ``output_cfg.export_formats``, a
+    Each frame is shown as ``log₁₀`` of the channel unit on its display range in the channel's
+    sunpy colour map, with a colour bar beside it unless ``euv_cfg.colorbar`` is off. The display
+    range of a channel is its entry in ``display_ranges`` when given, else
+    :func:`euv_display_range` of the frame. When ``"fits"`` is in ``output_cfg.export_formats``, a
     WCS-registered FITS per channel holds the physical frame
     (:func:`qorona.io.fits.write_euv_fits`).
 
@@ -369,7 +375,11 @@ def write_euv(
     ranges: dict[str, tuple[float, float]] = {}
     for name, frame in result.frames.items():
         channel = result.tables[name].channel
-        ranges[name] = euv_display_range(frame, channel, euv_cfg)
+        ranges[name] = (
+            display_ranges[name]
+            if display_ranges is not None
+            else euv_display_range(frame, channel, euv_cfg)
+        )
         write_png(images[name], _euv_rgb(frame, channel.colormap, *ranges[name]))
         low, high = ranges[name]
         if _below_display_range(frame, result.impact, low):

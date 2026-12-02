@@ -62,6 +62,7 @@ nav:
       - EUV imaging: products/euv.md
       - Q-maps: products/qmaps.md
       - Field lines: products/fieldlines.md
+      - Rotation movies: products/rotation.md
   - Guides:
       - Camera and viewpoint: camera.md
       - Solution time and frame: time-and-frame.md
