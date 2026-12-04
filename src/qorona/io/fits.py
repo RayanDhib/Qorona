@@ -241,12 +241,14 @@ def _flipped(frame: np.ndarray) -> np.ndarray:
 
 
 def write_render_fits(result: RenderResult, path: Path, provenance: dict[str, Any]) -> None:
-    """Write the quantitative Q⊥ FITS: one image HDU of LOS-averaged log₁₀ Q⊥.
+    """Write the quantitative Q⊥ FITS: LOS-averaged log₁₀ Q⊥, plus the polarity map if rendered.
 
-    The data is the channel-mean of :attr:`~qorona.render.los.RenderResult.signal` (the
+    The primary data is the channel-mean of :attr:`~qorona.render.los.RenderResult.signal` (the
     quantity the grayscale PNG stretches, before the stretch), float32, ``NaN`` where a
-    pixel has no valid sample. Raises :class:`ValueError` when the provenance carries no
-    timestamp (the CLI refuses earlier; this guards the library surface).
+    pixel has no valid sample. When the render carries a polarity map
+    (:attr:`~qorona.render.los.RenderResult.polarity`), a ``POLARITY`` image extension with the
+    same WCS holds it, float32 in ``[-1, +1]``. Raises :class:`ValueError` when the provenance
+    carries no timestamp (the CLI refuses earlier; this guards the library surface).
     """
     from astropy.io import fits
 
@@ -254,9 +256,9 @@ def write_render_fits(result: RenderResult, path: Path, provenance: dict[str, An
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=RuntimeWarning)  # all-NaN pixels
         data = np.nanmean(result.signal, axis=2)
-    header = camera_wcs_header(
-        provenance["camera"], timestamp, data.shape, frame=_provenance_frame(provenance)
-    )
+    camera = provenance["camera"]
+    solution_frame = _provenance_frame(provenance)
+    header = camera_wcs_header(camera, timestamp, data.shape, frame=solution_frame)
     _identity_cards(header, provenance, detector="QPERP")
     _citation_cards(header)
     header["BTYPE"] = ("log10(Qperp)", "LOS-averaged log10 squashing factor")
@@ -267,7 +269,16 @@ def write_render_fits(result: RenderResult, path: Path, provenance: dict[str, An
         header["HV_DMIN"] = (float(clamp[0]), "JHelioviewer display minimum")
         header["HV_DMAX"] = (float(clamp[1]), "JHelioviewer display maximum")
     _provenance_cards(header, provenance)
-    fits.HDUList([fits.PrimaryHDU(_flipped(data), header)]).writeto(path, overwrite=True)
+    hdus: list[Any] = [fits.PrimaryHDU(_flipped(data), header)]
+    if result.polarity is not None:
+        ext_header = camera_wcs_header(
+            camera, timestamp, result.polarity.shape, frame=solution_frame
+        )
+        _identity_cards(ext_header, provenance, detector="QPERP")
+        ext_header["BTYPE"] = ("net polarity", "-1 inward, +1 outward, LOS-weighted mean")
+        ext_header["BUNIT"] = ("1", "dimensionless")
+        hdus.append(fits.ImageHDU(_flipped(result.polarity), ext_header, name="POLARITY"))
+    fits.HDUList(hdus).writeto(path, overwrite=True)
 
 
 def write_brightness_fits(

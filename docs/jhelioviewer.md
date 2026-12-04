@@ -19,7 +19,9 @@ qorona render data/coconut_corona.qor -o data/earth.png --fov 8 --observer earth
 
 `--export fits` writes a FITS file beside the PNG:
 
-- `render`: the line-of-sight average of log₁₀ Q⊥ (float32).
+- `render`: the line-of-sight average of log₁₀ Q⊥ (float32). With `--polarity-mode hue`, a
+  `POLARITY` extension holds the polarity map. See
+  [Polarity](products/polarity.md#exported-values).
 - `wl`: the display frame, and the raw pB and total frames as extensions.
 - `euv`: the frame in the unit of the channel (float32). See
   [EUV imaging](products/euv.md#exported-values).

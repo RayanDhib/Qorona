@@ -528,14 +528,14 @@ def _finalize(
 
     In ``"eclipse"`` mode the disk is darkened image-side (the orthogonal companion to the
     in-integral body mask, :func:`~qorona.render.image.occultation_mask`): the opaque core is
-    ``NaN``-ed in ``signal`` and zeroed in ``coverage`` *before* the stretch (so its hidden
-    through-disk column neither shows nor biases the off-limb contrast, and the metrics match the
-    black image) while the partially-visible feather annulus stays as computed and both images are
-    faded at the limb by the :func:`~qorona.render.image.eclipse_alpha` darkening. The scalar clamp
-    fractions are left full-column: a volume
-    dynamic-range diagnostic, not a per-pixel visible metric. ``"opaque"`` and ``"none"`` leave the
-    images untouched here. The ``"composite"`` mode never reaches here: :func:`render` assembles it
-    from an eclipse pass and a small-fov opaque pass (:func:`_composite_image`).
+    ``NaN``-ed in ``signal`` and ``polarity`` and zeroed in ``coverage`` *before* the stretch (so
+    its hidden through-disk column neither shows nor biases the off-limb contrast, and the metrics
+    match the black image) while the partially-visible feather annulus stays as computed and both
+    images are faded at the limb by the :func:`~qorona.render.image.eclipse_alpha` darkening. The
+    scalar clamp fractions are left full-column: a volume dynamic-range diagnostic, not a per-pixel
+    visible metric. ``"opaque"`` and ``"none"`` leave the images untouched here. The
+    ``"composite"`` mode never reaches here: :func:`render` assembles it from an eclipse pass and a
+    small-fov opaque pass (:func:`_composite_image`).
 
     A ``blank`` pixel, one the domain cannot fill (:func:`~qorona.render.image.domain_blank`), is
     ``NaN`` in ``signal`` and ``polarity`` and 0 in ``coverage`` before the stretch, so it does not
@@ -546,6 +546,8 @@ def _finalize(
         core = alpha <= 0.0
         signal = np.where(core[:, None], np.nan, signal)
         coverage = np.where(core, 0.0, coverage)
+        if polarity is not None:
+            polarity = np.where(core, np.nan, polarity)
     else:
         alpha = None
     if blank.any():
