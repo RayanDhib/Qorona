@@ -482,6 +482,18 @@ def _integrate_batch(
     return terminal_state, ends, lengths, paths_out
 
 
+def _interleaved_order(n: int) -> np.ndarray:
+    """Return the order that interleaves the first and the second half of ``n`` rows.
+
+    Row ``2k`` of the result is row ``k``, and row ``2k + 1`` is row ``ceil(n / 2) + k``.
+    """
+    half = (n + 1) // 2
+    order = np.empty(n, dtype=np.int64)
+    order[0::2] = np.arange(half)
+    order[1::2] = np.arange(half, n)
+    return order
+
+
 def _integrate(
     field: Field,
     rhs: Callable[[np.ndarray, np.ndarray], np.ndarray],
@@ -597,11 +609,16 @@ def _integrate(
     if HAVE_NUMBA and jit_field is not None:
         from qorona.accel.kernels import integrate_batch_jit
 
-        state0 = np.ascontiguousarray(state0, dtype=np.float64)
+        # The kernel gives each thread an equal block of consecutive rows. The callers put all the
+        # backward half-lines before all the forward half-lines, and for a seed on a boundary sphere
+        # one half-line exits at once. In that order, half of the threads would get almost all the
+        # work. Thus the kernel gets the two halves interleaved, and the results go back to the
+        # caller's order. Each row is integrated independently, so the results do not change.
+        order = _interleaved_order(state0.shape[0])
         terminal_state, ends, lengths = integrate_batch_jit(
-            state0,
-            np.ascontiguousarray(active, dtype=np.bool_),
-            np.ascontiguousarray(directions, dtype=np.float64),
+            np.ascontiguousarray(state0[order], dtype=np.float64),
+            np.ascontiguousarray(active[order], dtype=np.bool_),
+            np.ascontiguousarray(directions[order], dtype=np.float64),
             transport,
             jit_field,
             np.ascontiguousarray(atol, dtype=np.float64),
@@ -614,9 +631,10 @@ def _integrate(
             float(weak_threshold),
             int(turn_min),
         )
+        restore = np.argsort(order)
         if progress is not None:
             progress(state0.shape[0])
-        return terminal_state, ends, lengths, None
+        return terminal_state[restore], ends[restore], lengths[restore], None
 
     return _integrate_batch(
         field,
