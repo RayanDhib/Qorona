@@ -1,21 +1,23 @@
 # Supported models
 
-Qorona finds the model from the file extension. `--model` overrides it.
+Qorona identifies the model from the file extension. Use `--model` (`coconut`, `mas`, `euhforia`
+or `icarus`) to override the automatic detection.
 
 | Model | Category | Input |
 |-------|----------|-------|
 | [COCONUT](#coconut) | corona | COOLFluiD `.CFmesh` (also `.xz`-compressed), Tecplot `.plt` |
 | [MAS](#mas) | corona | HDF4 or HDF5, one file per variable |
+| [EUHFORIA](#euhforia) | heliosphere | VTK `.vts` |
 | [Icarus](#icarus) | heliosphere | VTK `.vtu` |
 
-The [category](../heliospheric.md#the-solution-category) sets the defaults that depend on scale.
-The [References](#references) give the papers of each model.
+The [solution category](../heliospheric.md#the-solution-category) determines the defaults that
+depend on scale. The [References](#references) section lists the papers describing each model.
 
 ## COCONUT
 
-COCONUT writes [COOLFluiD](https://github.com/andrealani/COOLFluiD) `.CFmesh` files and Tecplot
-`.plt` exports. Qorona reads `.xz`-compressed `.CFmesh` files directly. Give the solution file to
-any command:
+COCONUT produces [COOLFluiD](https://github.com/andrealani/COOLFluiD) `.CFmesh` files and Tecplot
+`.plt` exports. Qorona reads `.xz`-compressed `.CFmesh` files directly. Pass the solution file to
+any command, with its time (see [Solution time and frame](../time-and-frame.md)):
 
 ```bash
 qorona info data/coconut_corona.CFmesh.xz --timestamp 2025-10-09T18:19:52
@@ -23,8 +25,9 @@ qorona info data/coconut_corona.CFmesh.xz --timestamp 2025-10-09T18:19:52
 
 ## MAS
 
-[MAS](https://www.predsci.com/) (Predictive Science) writes one HDF4 or HDF5 file for each
-variable (`rho002.hdf`, `br002.hdf` and more, or `.h5`). Give any file of the set. Qorona finds the other variables.
+[MAS](https://www.predsci.com/) (Predictive Science) produces one HDF4 or HDF5 file per variable
+(for example `rho002.hdf` and `br002.hdf`, or the same names in `.h5`). Pass any file from the set,
+and Qorona finds the other variables.
 
 ```bash
 qorona info br002.hdf
@@ -32,12 +35,26 @@ qorona info br002.hdf
 
 - The file name must contain a MAS variable token: `rho`, `br`, `bt`, `bp`, `vr`, `vt`, `vp`, `t`
   or `p`.
-- Public MAS solutions are on [MHDweb](https://www.predsci.com/mhdweb/data_access.php).
-- For [EUV imaging](../products/euv.md), keep the temperature (`t`) or pressure (`p`) file with
-  the others. If the `omas` log of the run is in the same folder, Qorona reads the
-  transition-region temperature of the run from it.
-- MAS input needs pyhdf (HDF4) or h5py (HDF5), which are part of the default install. If one is
-  missing, the CLI tells you how to install it.
+- Public MAS solutions are available on [MHDweb](https://www.predsci.com/mhdweb/data_access.php).
+- For [EUV imaging](../products/euv.md), keep the temperature (`t`) or pressure (`p`) file
+  alongside the other files. If the run's log file, `omas`, is in the same folder, Qorona also reads
+  the transition-region temperature from it.
+- MAS input requires `pyhdf` (HDF4) or `h5py` (HDF5), both included in the default install. If
+  either is missing, the CLI explains how to install it.
+
+## EUHFORIA
+
+EUHFORIA is an MHD model of the inner heliosphere. Qorona reads its VTK `.vts` snapshots:
+
+```bash
+qorona info 2015-06-18T01-03-05.vts
+```
+
+- Qorona reads the snapshot time from the file name and sets the solution frame to HEEQ
+  (Heliocentric Earth Equatorial). This allows `--observer earth` to work without additional flags.
+  See [EUHFORIA](../euhforia.md) for the commands and views.
+- The domain covers latitudes from -60 to +60 degrees. The polar regions beyond this range are
+  [left empty](../euhforia.md#the-latitude-limits).
 
 ## Icarus
 
@@ -47,22 +64,22 @@ Icarus is a heliospheric MHD model built on MPI-AMRVAC. Qorona reads its VTK `.v
 qorona info data/icarus_snapshot.vtu
 ```
 
-- Qorona reads single-level grids, with uniform or stretched radial spacing. It stops with an error
-  on an adaptively refined (AMR) file.
-- Qorona does not read the native AMRVAC `.dat` file.
-- For the views, the run settings (`--par`, `--magnetogram-time`, `--relaxation`) and the defaults
-  of a heliospheric solution, see [Heliospheric solutions](../heliospheric.md).
+- Qorona supports single-level grids with uniform or stretched radial spacing. It stops with an
+  error if given an adaptively refined (AMR) file.
+- Qorona does not support native AMRVAC `.dat` files.
+- For the available views and run settings (`--par`, `--magnetogram-time`, `--relaxation`), see
+  [Icarus](../icarus.md).
 
 ## Adding a model
 
-A new model or file format needs one new reader for the common interface. A contributor guide is
-planned.
+Adding a new model or file format requires a single reader that implements the common interface.
+A contributor guide is planned.
 
 ## References
 
 **COCONUT**
 
-- Perri, B., et al. 2022, *The Astrophysical Journal*, 936, 19. The model description, with
+- Perri, B., et al. 2022, *The Astrophysical Journal*, 936, 19. The model description, including
   polytropic solutions. [doi:10.3847/1538-4357/ac7237](https://doi.org/10.3847/1538-4357/ac7237)
 - Baratashvili, T., et al. 2024, *Astronomy & Astrophysics*, 690, A184. The full MHD model,
   coupled to Icarus from the Sun to Earth.
@@ -76,6 +93,11 @@ planned.
   [doi:10.1063/1.873474](https://doi.org/10.1063/1.873474)
 - Linker, J. A., et al. 1999, *Journal of Geophysical Research*, 104, 9809. The corona during Whole
   Sun Month. [doi:10.1029/1998JA900159](https://doi.org/10.1029/1998JA900159)
+
+**EUHFORIA**
+
+- Pomoell, J., & Poedts, S. 2018, *Journal of Space Weather and Space Climate*, 8, A35. The model
+  description. [doi:10.1051/swsc/2018020](https://doi.org/10.1051/swsc/2018020)
 
 **Icarus**
 

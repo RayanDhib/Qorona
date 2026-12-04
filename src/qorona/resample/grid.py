@@ -29,7 +29,11 @@ from dataclasses import dataclass
 import numpy as np
 
 from qorona.accel import JitGrid
-from qorona.geometry import cartesian_to_spherical, spherical_to_cartesian
+from qorona.geometry import (
+    cartesian_to_spherical,
+    colatitude_band_cosines,
+    spherical_to_cartesian,
+)
 
 #: Ghost layers required per side by the Keys 4-point stencil (offsets -1..+2).
 GHOST = 2
@@ -157,12 +161,18 @@ class SphericalGrid:
         Number of nodes along the colatitude axis.
     n_phi
         Number of nodes along the azimuth axis (must be even for pole reflection).
+    colatitude_extent
+        ``(theta_min, theta_max)`` colatitude edges of the model domain in radians, or ``None``
+        when the domain reaches the poles. The nodes always cover the whole sphere; beyond the
+        edges they hold interpolation support only, and every result stops at the edges, as at the
+        inner and outer radii.
     """
 
     spacing: RadialSpacing
     n_r: int
     n_theta: int
     n_phi: int
+    colatitude_extent: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         # n_phi must be even so the pole reflection (a φ → φ+π shift of n_phi/2 columns) lands
@@ -293,6 +303,7 @@ class SphericalGrid:
         spacing_code = _SPACING_CODES.get(type(self.spacing))
         if spacing_code is None:
             return None
+        cos_min, cos_max = colatitude_band_cosines(self.colatitude_extent)
         return JitGrid(
             n_r=self.n_r,
             n_theta=self.n_theta,
@@ -301,6 +312,8 @@ class SphericalGrid:
             r_inner=float(self.radii[0]),
             r_outer=float(self.radii[-1]),
             exponent=float(getattr(self.spacing, "exponent", 1.0)),  # 1.0: unused off power-law
+            cos_theta_min=cos_min,
+            cos_theta_max=cos_max,
         )
 
 

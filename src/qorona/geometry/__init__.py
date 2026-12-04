@@ -10,20 +10,26 @@ from __future__ import annotations
 
 from qorona.geometry.camera import Camera, OrthographicCamera, PerspectiveCamera, Rays
 from qorona.geometry.coordinates import (
+    WHOLE_SPHERE_COSINES,
     cartesian_to_spherical,
     cartesian_to_spherical_vectors,
+    colatitude_band_cosines,
+    outside_colatitude_band,
     spherical_coordinate_jacobian,
     spherical_to_cartesian,
     spherical_to_cartesian_vectors,
 )
 
 __all__ = [
+    "WHOLE_SPHERE_COSINES",
     "Camera",
     "OrthographicCamera",
     "PerspectiveCamera",
     "Rays",
     "cartesian_to_spherical",
     "cartesian_to_spherical_vectors",
+    "colatitude_band_cosines",
+    "outside_colatitude_band",
     "spherical_coordinate_jacobian",
     "spherical_to_cartesian",
     "spherical_to_cartesian_vectors",

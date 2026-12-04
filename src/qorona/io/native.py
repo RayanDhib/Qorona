@@ -165,6 +165,11 @@ class NativeSolution:
     structured
         Native structured-spherical axes when the points form a regular grid (readers of
         structured models set it); ``None`` for unstructured meshes.
+    colatitude_extent
+        ``(theta_min, theta_max)`` colatitude edges of the model domain in radians, or ``None``
+        when the domain reaches the poles. A reader sets it only when the cells of the model stop
+        short of the poles (e.g. EUHFORIA, latitudes ±60°). The edges are a boundary of the domain,
+        like the inner and outer shells: no result reads the field beyond them.
     """
 
     nodes: Quantity
@@ -174,6 +179,7 @@ class NativeSolution:
     boundaries: dict[str, Boundary]
     metadata: SolutionMetadata
     structured: StructuredMesh | None = None
+    colatitude_extent: tuple[float, float] | None = None
 
     @property
     def n_nodes(self) -> int:

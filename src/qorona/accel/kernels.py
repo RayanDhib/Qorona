@@ -56,6 +56,7 @@ _NULL = int(Endpoint.NULL)
 _MAX_STEPS = int(Endpoint.MAX_STEPS)
 _STALLED = int(Endpoint.STALLED)
 _DEFLECTED = int(Endpoint.DEFLECTED)
+_LATERAL = int(Endpoint.LATERAL)
 
 _TWO_PI = 2.0 * math.pi
 
@@ -451,6 +452,17 @@ def _sign(value: float) -> float:
 
 
 @njit(cache=True)
+def _outside_band(x: float, y: float, z: float, cos_min: float, cos_max: float) -> bool:
+    """Whether a point lies beyond a colatitude edge: ``z > r·cos_min`` or ``z < r·cos_max``.
+
+    The arithmetic of :func:`~qorona.geometry.outside_colatitude_band`; the whole-sphere sentinels
+    never reach it.
+    """
+    r = math.sqrt(x * x + y * y + z * z)
+    return z > r * cos_min or z < r * cos_max
+
+
+@njit(cache=True)
 def _localize_foot(state: np.ndarray, coeff: np.ndarray, step: float, r_target: float) -> float:
     """Vectorless bisection of ``|x(θ)| = R`` over ``[0, 1]`` (the dense-output foot position)."""
     tsq = r_target * r_target
@@ -491,8 +503,13 @@ def _integrate_line(
     caller pre-fills ``NaN``) for an aborted line. Byte-for-byte the reference adaptive loop: PI
     step control with the no-growth-after-rejection cap, the CFL ceiling, the parameter-free null
     guard, the stall guard (``max_reversals``), the sharp-turn guard (``turn_cos`` / ``turn_radius``
-    / ``weak_threshold``), inclusive boundary crossing, and dense-output foot-landing.
+    / ``weak_threshold``), inclusive boundary crossing, dense-output foot-landing, and the
+    colatitude edges (a seed, an accepted step end or a foot beyond one gives ``LATERAL``).
     """
+    cos_min = fld.cos_theta_min
+    cos_max = fld.cos_theta_max
+    if _outside_band(state0[0], state0[1], state0[2], cos_min, cos_max):
+        return _LATERAL, 0.0
     sd = state0.shape[0]
     state = state0.copy()
     derivative = np.empty(sd)
@@ -557,6 +574,8 @@ def _integrate_line(
             base_factor = _SAFETY * err ** (-_ALPHA)
 
         if accepted and not crossed:
+            if _outside_band(new_state[0], new_state[1], new_state[2], cos_min, cos_max):
+                return _LATERAL, arc_length
             # B̂_prev · B̂_new across the step (the position block of the FSAL derivative, still the
             # previous step's value here, against the new FSAL stage): one dot for both weak-field
             # guards, taken before the FSAL stage is rolled forward.
@@ -616,6 +635,10 @@ def _integrate_line(
                     + th3 * coeff[2, d]
                     + th4 * coeff[3, d]
                 )
+            if _outside_band(out_state[0], out_state[1], out_state[2], cos_min, cos_max):
+                for d in range(sd):
+                    out_state[d] = math.nan
+                return _LATERAL, arc_length
             return (_OUTER if crossed_outer else _INNER), arc_length + theta_star * step_now
         else:
             if base_factor < _MIN_FACTOR:
@@ -791,8 +814,13 @@ def _paint_half_line(
     sub-samples the dense output at a pitch of ``paint_step`` times the local volume cell and
     appends each newly-entered voxel (deduped against ``last_flat``) to ``out_voxels[count:]``.
     Returns the updated ``(count, last_flat, overflow)``; ``overflow`` is ``True`` if the run hit
-    ``max_deposits`` (the line's tail is then dropped).
+    ``max_deposits`` (the line's tail is then dropped). At a colatitude edge it stops, as
+    :func:`_integrate_line` does, without painting the step that leaves the band.
     """
+    cos_min = fld.cos_theta_min
+    cos_max = fld.cos_theta_max
+    if _outside_band(seed[0], seed[1], seed[2], cos_min, cos_max):
+        return count, last_flat, False
     state = seed.copy()
     derivative = np.empty(3)
     _eval_rhs(derivative, state, False, direction, fld)
@@ -867,6 +895,8 @@ def _paint_half_line(
             # region where the volume cell shrinks (toward the inner boundary or a pole) still
             # sub-samples finely enough not to skip a voxel.
             _dense_position(state, coeff, step_now, theta_end, point)
+            if _outside_band(point[0], point[1], point[2], cos_min, cos_max):
+                return count, last_flat, False
             extent = _vol_cell_extent(vg, state[0], state[1], state[2])
             extent_end = _vol_cell_extent(vg, point[0], point[1], point[2])
             if extent_end < extent:
@@ -1183,6 +1213,12 @@ def render_batch_jit(
                 continue
             if occulting and s < -s_body:
                 continue
+            # A sample beyond a colatitude edge of the domain is off the path, as beyond the shell.
+            px = ox + s * lx
+            py = oy + s * ly
+            pz = oz + s * lz
+            if _outside_band(px, py, pz, vg.cos_theta_min, vg.cos_theta_max):
+                continue
 
             w0 = 1.0
             w1 = 1.0
@@ -1205,9 +1241,6 @@ def render_batch_jit(
             pden1 += w1
             pden2 += w2
 
-            px = ox + s * lx
-            py = oy + s * ly
-            pz = oz + s * lz
             r_point, theta, phi = _spherical(px, py, pz)
             # Mirror QPerpVolume.sample: the point-radius shell mask (NaN outside) and the same
             # index map.
@@ -1379,6 +1412,9 @@ def brightness_batch_jit(
             pz = oz + s * lz
             r_point, theta, phi = _spherical(px, py, pz)
             if r_point < r_inner or r_point > r_outer:
+                continue
+            # No plasma beyond a colatitude edge of the domain, as beyond the shell.
+            if _outside_band(px, py, pz, dg.cos_theta_min, dg.cos_theta_max):
                 continue
             parameter, _ = _radial_parameter_and_derivative(
                 r_point, dg.spacing_code, r_inner, r_outer, dg.exponent

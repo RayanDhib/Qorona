@@ -44,12 +44,17 @@ class SolutionReader(ABC):
         solar surface; the locked coronal defaults apply) or ``"heliosphere"`` (domain far
         above the surface; the internal shell adopts the native radial extent and the
         scale-coupled defaults derive from it).
+    frame
+        The heliographic frame of the model's longitudes when the model fixes it (e.g.
+        ``"stonyhurst"``), or ``None`` when the user declares it. The CLI uses it when
+        ``--frame`` is not given.
     """
 
     model: str
     file_format: str
     extensions: tuple[str, ...]
     category: str = "corona"
+    frame: str | None = None
 
     @abstractmethod
     def read(self, path: str | Path, *, show_progress: bool = True) -> NativeSolution:
@@ -72,12 +77,22 @@ class SolutionReader(ABC):
         """
         return False
 
+    @classmethod
+    def recorded_timestamp(cls, path: str | Path) -> str | None:
+        """Return the UTC ISO-8601 snapshot time that the file records, or ``None``.
+
+        The default returns ``None`` (the user gives the time). A reader overrides it when its
+        files record the time, e.g. in the file name. The CLI uses it when ``--timestamp`` is not
+        given.
+        """
+        return None
+
 
 def synthesize_shell_boundaries(inner: float, outer: float) -> dict[str, Boundary]:
     """Face-less inner/outer shell boundaries for meshes whose file carries no tags.
 
-    Structured models (MAS, Icarus) store no boundary surfaces; only a ``mean_radius`` and a
-    descriptive ``source_name`` are consumed downstream, so the shells carry empty face and
+    Structured models (MAS, EUHFORIA, Icarus) store no boundary surfaces; only a ``mean_radius``
+    and a descriptive ``source_name`` are consumed downstream, so the shells carry empty face and
     adjacency arrays.
 
     Parameters

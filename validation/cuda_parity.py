@@ -3,10 +3,11 @@
 A differential diagnostic that runs :func:`~qorona.squashing.compute_squashing` over the same seeds
 on the float64 CPU reference (``device="cpu"``) and on **both** GPU precisions (``device="gpu"``
 with the explicit ``precision`` argument set to ``float64`` then ``mixed``), printing each GPU
-kernel's per-line Q⊥ agreement distribution against that reference over four cases.
+kernel's per-line Q⊥ agreement distribution against that reference over five cases.
 The float64 column shows the FMA / decision-divergence tail; the **mixed** column shows the
 mixed-mode tolerance (the float32 tricubic noise floor), which shows up only on the gridded
-cases (b, c) since the dipole (a, d) is the float64 closed form in both GPU kernels. The four cases:
+cases (b, c, e) since the dipole (a, d) is the float64 closed form in both GPU kernels. The five
+cases:
 
     (a) the analytic PFSS dipole, transport + position-only colatitude sweep;
     (b) a gridded :class:`~qorona.field.SampledField` (the axisymmetric dipole sampled on the
@@ -14,7 +15,10 @@ cases (b, c) since the dipole (a, d) is the float64 closed form in both GPU kern
     (c) an asymmetric gridded field (a tilted dipole, genuinely φ-dependent), stressing the
         ∇B̂ contraction the transport relies on;
     (d) a near-separatrix / grazing colatitude band on the dipole, the decision-divergence
-        regime where the FMA-rounding tail shows up.
+        regime where the FMA-rounding tail shows up;
+    (e) the tilted dipole of (c) on a grid whose domain stops at colatitudes 30° and 150°. Lines
+        that leave the domain through a colatitude edge end ``LATERAL``, and so do seeds beyond an
+        edge. For this case the study also counts the lines that end differently on the GPU.
 
 This is **report-only**: it prints the distribution (n valid, max rel, p99 rel, count above
 1e-6, and the three worst lines) and asserts **nothing**. The crisp correctness gate lives in
@@ -23,7 +27,8 @@ This is **report-only**: it prints the distribution (n valid, max rel, p99 rel, 
 backends agree line-by-line, including the small, expected ``>1e-6`` tail on the grazing band
 that the GPU's FMA contraction produces.
 
-Only Q⊥ is compared: the integration kernels do not expose per-line step counts.
+The study compares Q⊥ for all cases and the line ends for case (e). It does not compare step
+counts: the integration kernels do not expose them.
 
 Run on demand (writes ``validation/figures/cuda_parity.png`` when matplotlib is present):
 
@@ -39,12 +44,21 @@ import numpy as np
 from qorona.field import PfssDipoleField, SampledField
 from qorona.geometry import spherical_to_cartesian
 from qorona.resample.grid import LogarithmicSpacing, SphericalGrid, pad_field
-from qorona.squashing import compute_squashing
+from qorona.squashing import SquashingResult, compute_squashing
+from qorona.trace.fieldline import Endpoint
 
 #: Seed radius (just above the inner boundary), matching the dipole study.
 R_SEED = 1.01
 #: Small internal mesh for the gridded cases (cheap, but resolves the closed/open structure).
 _GRID = SphericalGrid(LogarithmicSpacing(1.0, 2.5), n_r=16, n_theta=48, n_phi=96)
+#: The same mesh, with a domain that stops at colatitudes 30° and 150° (case e).
+_BANDED_GRID = SphericalGrid(
+    LogarithmicSpacing(1.0, 2.5),
+    n_r=16,
+    n_theta=48,
+    n_phi=96,
+    colatitude_extent=(np.deg2rad(30.0), np.deg2rad(150.0)),
+)
 _FIGURE_PATH = Path(__file__).parent / "figures" / "cuda_parity.png"
 
 
@@ -70,8 +84,8 @@ def _gridded_dipole() -> SampledField:
     return SampledField(_GRID, pad_field(b_nodes), normalization="test")
 
 
-def _tilted_dipole(tilt_deg: float = 30.0) -> SampledField:
-    """Sample a dipole tilted by ``tilt_deg`` about the y-axis onto :data:`_GRID`.
+def _tilted_dipole(tilt_deg: float = 30.0, grid: SphericalGrid = _GRID) -> SampledField:
+    """Sample a dipole tilted by ``tilt_deg`` about the y-axis onto ``grid``.
 
     Rotating the dipole off the polar axis makes the field genuinely φ-dependent (it is no longer
     axisymmetric), which exercises the full ∇B̂ contraction in the deviation-vector transport.
@@ -81,26 +95,46 @@ def _tilted_dipole(tilt_deg: float = 30.0) -> SampledField:
     angle = np.deg2rad(tilt_deg)
     cos, sin = np.cos(angle), np.sin(angle)
     rotation = np.array([[cos, 0.0, sin], [0.0, 1.0, 0.0], [-sin, 0.0, cos]], dtype=np.float64)
-    nodes = _GRID.node_points().reshape(-1, 3)
+    nodes = grid.node_points().reshape(-1, 3)
     b_dipole_frame = PfssDipoleField().sample(nodes @ rotation, gradient=False).b
     b_tilt = (rotation @ b_dipole_frame[..., None])[..., 0]
-    b_tilt = b_tilt.reshape((_GRID.n_r, _GRID.n_theta, _GRID.n_phi, 3))
-    return SampledField(_GRID, pad_field(b_tilt), normalization="test")
+    b_tilt = b_tilt.reshape((grid.n_r, grid.n_theta, grid.n_phi, 3))
+    return SampledField(grid, pad_field(b_tilt), normalization="test")
+
+
+def _squashing(
+    field: object, seeds: np.ndarray, device: str, precision: str = "float64"
+) -> SquashingResult:
+    """Return the squashing result for ``seeds`` on ``field`` with the given backend and precision.
+
+    ``precision`` selects the CUDA kernel (``"float64"`` all-double or ``"mixed"`` float32
+    tricubic) for the ``device="gpu"`` path; it is inert on the CPU tiers.
+    """
+    return compute_squashing(
+        field,  # type: ignore[arg-type]
+        seeds, rtol=1e-6, device=device, precision=precision, show_progress=False,
+    )
 
 
 def _q_perp(
     field: object, seeds: np.ndarray, device: str, precision: str = "float64"
 ) -> np.ndarray:
-    """Return the per-line Q⊥ for ``seeds`` on ``field`` using the given backend and precision.
+    """Return the per-line Q⊥ for ``seeds`` on ``field`` with the given backend and precision."""
+    return _squashing(field, seeds, device, precision).q_perp
 
-    ``precision`` selects the CUDA kernel (``"float64"`` all-double or ``"mixed"`` float32
-    tricubic) for the ``device="gpu"`` path; it is inert on the CPU tiers.
-    """
-    result = compute_squashing(
-        field,  # type: ignore[arg-type]
-        seeds, rtol=1e-6, device=device, precision=precision, show_progress=False,
-    )
-    return result.q_perp
+
+def _report_ends(name: str, field: object, seeds: np.ndarray) -> None:
+    """Print how many lines end differently on the GPU than on the CPU, in both GPU precisions."""
+    ends_cpu = _squashing(field, seeds, "cpu").lines.ends
+    lateral_cpu = int((ends_cpu == Endpoint.LATERAL).any(axis=-1).sum())
+    for precision in ("float64", "mixed"):
+        ends_gpu = _squashing(field, seeds, "gpu", precision).lines.ends
+        differ = int((ends_gpu != ends_cpu).any(axis=-1).sum())
+        lateral_gpu = int((ends_gpu == Endpoint.LATERAL).any(axis=-1).sum())
+        print(
+            f"\n  [{name} [{precision}] ends]  differ: {differ} of {len(seeds)} lines  "
+            f"lateral lines: CPU {lateral_cpu}, GPU {lateral_gpu}"
+        )
 
 
 def _report(name: str, q_gpu: np.ndarray, q_cpu: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -168,13 +202,13 @@ def _make_figure(distributions: dict[str, np.ndarray]) -> None:
 
 
 def main() -> None:
-    """Run the four parity cases in both GPU precisions vs the CPU reference; print distributions.
+    """Run the five parity cases in both GPU precisions vs the CPU reference; print distributions.
 
     Each case is reported twice against the float64 CPU reference: the **float64** GPU kernel (the
     FMA / decision-divergence tail) and the **mixed** GPU kernel (the float32 tricubic noise
     floor). The dipole cases (a, d) are ``kind == 1`` (closed-form, float64 in both
-    GPU kernels), so their mixed tail matches their float64 tail; the gridded cases (b, c) ride the
-    tricubic, so their mixed tail re-derives the mixed-mode Q⊥ agreement tolerance.
+    GPU kernels), so their mixed tail matches their float64 tail; the gridded cases (b, c, e) ride
+    the tricubic, so their mixed tail re-derives the mixed-mode Q⊥ agreement tolerance.
     """
     dipole = PfssDipoleField()
     theta_sl = float(np.degrees(dipole.separatrix_colatitude(R_SEED)))
@@ -211,6 +245,15 @@ def main() -> None:
     north = north[np.abs(north - theta_sl) > 0.05]
     south = south[np.abs(south - (180.0 - theta_sl)) > 0.05]
     run_case("d: near-sep", "d: near-separatrix", dipole, _seeds(np.concatenate([north, south])))
+
+    # (e) the tilted dipole of (c) in a domain that stops at colatitudes 30 and 150 degrees. The
+    # seeds of (c) span 20 to 160 degrees, so some start beyond an edge and others cross one. The
+    # added seeds lie a fraction of a degree from an edge, so some lines land a foot beyond it.
+    banded = _tilted_dipole(grid=_BANDED_GRID)
+    colat_edges = np.array([29.9, 30.05, 30.2, 30.5, 149.5, 149.8, 149.95, 150.1])
+    seeds_e = _seeds_multi_azimuth(np.concatenate([colat_c, colat_edges]), azimuths)
+    run_case("e: banded", "e: tilted dipole, 30-150 deg", banded, seeds_e)
+    _report_ends("e: banded", banded, seeds_e)
 
     _make_figure(distributions)
 

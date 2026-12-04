@@ -66,7 +66,9 @@ from astropy import units as u
 from qorona.accel import HAVE_NUMBA, JitGrid, apply_workers
 from qorona.console import print_success, progress_bar
 from qorona.geometry.camera import Camera
+from qorona.geometry.coordinates import outside_colatitude_band
 from qorona.render.image import (
+    domain_blank,
     eclipse_alpha,
     occultation_mask,
     occulter_impact,
@@ -475,6 +477,12 @@ def _composite_image(
     return 1.0 - (1.0 - base) * (1.0 - overlay)
 
 
+def _domain_blank(camera: Camera, volume: QPerpVolume) -> np.ndarray:
+    """Return the ``(H·W,)`` pixels the domain of ``volume`` cannot fill (:func:`domain_blank`)."""
+    grid = volume.grid
+    return domain_blank(camera, float(grid.radii[0]), float(grid.radii[-1]), grid.colatitude_extent)
+
+
 def _finalize(
     signal: np.ndarray,
     coverage: np.ndarray,
@@ -484,6 +492,7 @@ def _finalize(
     upper_clamped: int,
     valid_total: int,
     *,
+    blank: np.ndarray,
     preset: WeightingPreset,
     percentiles: tuple[float, float],
     impact: np.ndarray,
@@ -527,6 +536,10 @@ def _finalize(
     dynamic-range diagnostic, not a per-pixel visible metric. ``"opaque"`` and ``"none"`` leave the
     images untouched here. The ``"composite"`` mode never reaches here: :func:`render` assembles it
     from an eclipse pass and a small-fov opaque pass (:func:`_composite_image`).
+
+    A ``blank`` pixel, one the domain cannot fill (:func:`~qorona.render.image.domain_blank`), is
+    ``NaN`` in ``signal`` and ``polarity`` and 0 in ``coverage`` before the stretch, so it does not
+    bias the contrast, and black in ``image`` and ``grayscale``.
     """
     if occult == "eclipse":
         alpha = eclipse_alpha(impact, r_occult, occult_softness)
@@ -535,6 +548,11 @@ def _finalize(
         coverage = np.where(core, 0.0, coverage)
     else:
         alpha = None
+    if blank.any():
+        signal = np.where(blank[:, None], np.nan, signal)
+        coverage = np.where(blank, 0.0, coverage)
+        if polarity is not None:
+            polarity = np.where(blank, np.nan, polarity)
 
     grayscale = scale_intensity(signal.mean(axis=1)[:, None], "linear", percentiles)[:, 0]
     if alpha is not None:
@@ -552,6 +570,9 @@ def _finalize(
         if alpha is not None:
             image = image * alpha[:, None]
         polarity_image = None
+    if blank.any():
+        grayscale = np.where(blank, 0.0, grayscale)
+        image = np.where(blank[:, None], 0.0, image)
 
     result = RenderResult(
         image=image.reshape(height, width, 3),
@@ -609,6 +630,7 @@ def _render_numpy(
 
     outer_radius = float(volume.grid.radii[-1])
     inner_radius = float(volume.grid.radii[0])
+    extent = volume.grid.colatitude_extent
     n_steps = int(np.ceil(2.0 * outer_radius / step)) + 1
     s = np.linspace(-outer_radius, outer_radius, n_steps)
 
@@ -636,6 +658,9 @@ def _render_numpy(
 
             in_shell = (radius >= inner_radius) & (radius <= outer_radius)
             on_path = in_shell & (s[None, :] <= batch_limit[:, None])
+            if extent is not None:
+                # A sample beyond a colatitude edge of the domain is off the path.
+                on_path = on_path & ~outside_colatitude_band(points, extent)
             if occult_body:
                 on_path = on_path & ~occultation_mask(
                     occulter_impact(batch_impact, batch_limit), s, r_occult
@@ -690,6 +715,7 @@ def _render_numpy(
         lower_clamped,
         upper_clamped,
         valid_total,
+        blank=_domain_blank(camera, volume),
         preset=preset,
         percentiles=percentiles,
         impact=impact,
@@ -844,6 +870,7 @@ def _render_numba(
         lower_clamped,
         upper_clamped,
         valid_total,
+        blank=_domain_blank(camera, volume),
         preset=preset,
         percentiles=percentiles,
         impact=impact,
@@ -965,6 +992,7 @@ def _render_cuda(
         int(counts[:, 0].sum()),
         int(counts[:, 1].sum()),
         int(counts[:, 2].sum()),
+        blank=_domain_blank(camera, volume),
         preset=preset,
         percentiles=percentiles,
         impact=occulter_impact(impact, observer_limit),

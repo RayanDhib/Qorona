@@ -24,7 +24,7 @@ from qorona.accel import JitField
 from qorona.field.base import Domain, Field, FieldSample
 from qorona.field.density import DensityVolume
 from qorona.field.interpolation import tricubic
-from qorona.geometry import spherical_coordinate_jacobian
+from qorona.geometry import colatitude_band_cosines, spherical_coordinate_jacobian
 from qorona.io.native import NativeSolution
 from qorona.resample.grid import _SPACING_CODES, GHOST, SphericalGrid, pad_field
 from qorona.resample.resampler import KnnMlsResampler, Resampler
@@ -75,6 +75,7 @@ class SampledField(Field):
             inner_radius=float(grid.radii[0]),
             outer_radius=float(grid.radii[-1]),
             frame="solution",
+            colatitude_extent=grid.colatitude_extent,
         )
 
     @classmethod
@@ -228,6 +229,7 @@ class SampledField(Field):
         if spacing_code is None:
             return None
         exponent = getattr(self.grid.spacing, "exponent", 1.0)
+        cos_min, cos_max = colatitude_band_cosines(self.grid.colatitude_extent)
         return JitField(
             kind=0,
             b_padded=self._b_padded,
@@ -241,4 +243,6 @@ class SampledField(Field):
             moment=0.0,
             background=0.0,
             char_const=0.0,
+            cos_theta_min=cos_min,
+            cos_theta_max=cos_max,
         )

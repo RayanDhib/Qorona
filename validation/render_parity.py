@@ -8,7 +8,9 @@ render backends and prints their agreement against the single-threaded NumPy ref
     (b) small-fov opaque at a fine step: scale-height weights and the in-integral body mask;
     (c) polarity hue: the nearest-cell polarity channel;
     (d) Thomson K: the density gather and the radial coefficient table;
-    (e) perspective, observer inside the domain: per-ray directions and the observer limit.
+    (e) perspective, observer inside the domain: per-ray directions and the observer limit;
+    (f) a domain that stops at colatitudes 30 and 150 degrees, Thomson K: samples beyond an edge
+        are off the path, and the pixels the domain cannot fill are blank on every backend.
 
 Report-only: prints max / p99 relative differences over finite pixels for the result arrays
 (signal, coverage, grayscale, image, polarity) and asserts nothing; the float64 column shows the
@@ -33,6 +35,14 @@ from qorona.resample.grid import LogarithmicSpacing, SphericalGrid
 from qorona.squashing.volume import QPerpVolume, _pack_volume
 
 _GRID = SphericalGrid(LogarithmicSpacing(1.0, 3.0), n_r=48, n_theta=72, n_phi=144)
+#: The same mesh, with a domain that stops at colatitudes 30° and 150° (case f).
+_BANDED_GRID = SphericalGrid(
+    LogarithmicSpacing(1.0, 3.0),
+    n_r=48,
+    n_theta=72,
+    n_phi=144,
+    colatitude_extent=(np.deg2rad(30.0), np.deg2rad(150.0)),
+)
 _CAMERA = OrthographicCamera.from_sub_observer(
     longitude=20.0, latitude=10.0, fov=6.5 * u.R_sun, pixels=(192, 192)
 )
@@ -58,34 +68,34 @@ _COMMON: dict[str, Any] = {
 }
 
 
-def _node_spherical() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return flat per-node ``(r, theta, phi)`` for :data:`_GRID`."""
-    nodes = _GRID.node_points().reshape(-1, 3)
+def _node_spherical(grid: SphericalGrid = _GRID) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return flat per-node ``(r, theta, phi)`` for ``grid``."""
+    nodes = grid.node_points().reshape(-1, 3)
     r = np.linalg.norm(nodes, axis=1)
     theta = np.arccos(np.clip(nodes[:, 2] / r, -1.0, 1.0))
     phi = np.mod(np.arctan2(nodes[:, 1], nodes[:, 0]), 2.0 * np.pi)
     return r, theta, phi
 
 
-def _synthetic_volume() -> QPerpVolume:
+def _synthetic_volume(grid: SphericalGrid = _GRID) -> QPerpVolume:
     """A smooth streamer-like log10 Q perp field with NaN holes and a polarity channel."""
-    r, theta, phi = _node_spherical()
+    r, theta, phi = _node_spherical(grid)
     log_q = (
         0.5
         + 2.5 * np.exp(-(((theta - np.pi / 2) / 0.35) ** 2)) * (1.0 + 0.5 * np.sin(4.0 * phi))
         + 1.5 * np.exp(-(((r - 1.8) / 0.2) ** 2))
     )
     log_q[np.sin(7.0 * phi) + np.cos(5.0 * theta) > 1.6] = np.nan
-    return _pack_volume(_GRID, log_q, np.sign(np.cos(theta)))
+    return _pack_volume(grid, log_q, np.sign(np.cos(theta)))
 
 
-def _synthetic_thomson() -> ThomsonWeight:
+def _synthetic_thomson(grid: SphericalGrid = _GRID) -> ThomsonWeight:
     """A hydrostatic-like density shape wrapped as the Thomson K weight."""
-    r, _, phi = _node_spherical()
+    r, _, phi = _node_spherical(grid)
     density = (np.exp(-(r - 1.0) / 0.3) * (1.0 + 0.2 * np.cos(2.0 * phi))).reshape(
-        _GRID.n_r, _GRID.n_theta, _GRID.n_phi
+        grid.n_r, grid.n_theta, grid.n_phi
     )
-    return ThomsonWeight(density=DensityVolume.from_grid_values(_GRID, density), mode="K")
+    return ThomsonWeight(density=DensityVolume.from_grid_values(grid, density), mode="K")
 
 
 def _compare(name: str, reference: Any, candidate: Any, threshold: float) -> str:
@@ -121,24 +131,29 @@ def _compare(name: str, reference: Any, candidate: Any, threshold: float) -> str
 
 def main() -> None:
     volume = _synthetic_volume()
-    cases: list[tuple[str, Camera, dict[str, Any]]] = [
+    banded = _synthetic_volume(_BANDED_GRID)
+    cases: list[tuple[str, QPerpVolume, Camera, dict[str, Any]]] = [
         (
             "(a) large-fov eclipse",
+            volume,
             _CAMERA,
             {"preset": LARGE_FOV, "occult": "eclipse", "step": 0.02},
         ),
         (
             "(b) small-fov opaque",
+            volume,
             _CAMERA,
             {"preset": SMALL_FOV, "occult": "opaque", "step": 0.005},
         ),
         (
             "(c) polarity hue",
+            volume,
             _CAMERA,
             {"preset": LARGE_FOV, "occult": "eclipse", "step": 0.02, "polarity_mode": "hue"},
         ),
         (
             "(d) thomson K",
+            volume,
             _CAMERA,
             {
                 "preset": LARGE_FOV,
@@ -149,17 +164,29 @@ def main() -> None:
         ),
         (
             "(e) perspective inside",
+            volume,
             _INSIDE_CAMERA,
             {"preset": LARGE_FOV, "occult": "opaque", "step": 0.02, "polarity_mode": "hue"},
         ),
+        (
+            "(f) colatitude band",
+            banded,
+            _CAMERA,
+            {
+                "preset": LARGE_FOV,
+                "occult": "eclipse",
+                "step": 0.02,
+                "thomson": _synthetic_thomson(_BANDED_GRID),
+            },
+        ),
     ]
-    for label, camera, case in cases:
+    for label, case_volume, camera, case in cases:
         case_kw = {**_COMMON, **case}
         print(label)
-        reference = _render_numpy(volume, camera, chunk_size=500_000, **case_kw)
-        cpu = render(volume, camera, device="cpu", **case_kw)
-        gpu64 = render(volume, camera, device="gpu", precision="float64", **case_kw)
-        mixed = render(volume, camera, device="gpu", precision="mixed", **case_kw)
+        reference = _render_numpy(case_volume, camera, chunk_size=500_000, **case_kw)
+        cpu = render(case_volume, camera, device="cpu", **case_kw)
+        gpu64 = render(case_volume, camera, device="gpu", precision="float64", **case_kw)
+        mixed = render(case_volume, camera, device="gpu", precision="mixed", **case_kw)
         print(_compare("numba-cpu", reference, cpu, 1e-9))
         print(_compare("cuda float64", reference, gpu64, 1e-6))
         print(_compare("cuda mixed", reference, mixed, 1e-4))

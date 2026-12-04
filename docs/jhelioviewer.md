@@ -56,5 +56,5 @@ JHelioviewer: the lines show in 3-D, at their time on the timeline.
 ## Positions in Carrington coordinates
 
 Both exports write positions in Carrington coordinates, as JHelioviewer expects. Qorona converts them
-from the declared frame of the solution. A wrong `--frame` moves the export by up to 360 degrees in
+from the declared frame of the solution. A wrong `--frame` moves the export by up to 180 degrees in
 longitude. See [Solution time and frame](time-and-frame.md).

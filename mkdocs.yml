@@ -72,6 +72,8 @@ nav:
       - HPC clusters: getting-started/hpc.md
   - Heliosphere and PUNCH:
       - Heliospheric solutions: heliospheric.md
+      - EUHFORIA: euhforia.md
+      - Icarus: icarus.md
       - Comparing with PUNCH: punch.md
       - PUNCH comparison details: punch-details.md
   - Reference:

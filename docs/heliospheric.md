@@ -1,104 +1,65 @@
 # Heliospheric solutions
 
-A heliospheric solution starts far above the solar surface and reaches 1 astronomical unit (AU) or
-more. Qorona runs the same pipeline on it, with defaults that follow its scale.
-[Icarus](getting-started/supported-models.md#icarus) is a supported heliospheric model.
+A heliospheric solution extends from well above the solar surface to 1 astronomical unit (AU) or
+beyond. Qorona runs the same pipeline on these solutions, with defaults adapted to their scale.
 
-## Quick start
+Each supported heliospheric model has its own page, including a quick start and an overview of its
+views:
 
-Each command runs with no flags on a heliospheric solution. The examples use an Icarus snapshot:
+- [EUHFORIA](euhforia.md): `.vts` snapshots. All commands, including the view from Earth, work
+  without additional flags.
+- [Icarus](icarus.md): `.vtu` snapshots. The view from Earth and the other features that need the
+  time require the [run settings](icarus.md#run-settings) of the snapshot.
 
-```bash
-qorona info       data/icarus_snapshot.vtu
-qorona run        data/icarus_snapshot.vtu -o qperp_1au.png
-qorona build      data/icarus_snapshot.vtu -o icarus.qor
-qorona wl         data/icarus_snapshot.vtu -o wl.png
-qorona fieldlines data/icarus_snapshot.vtu -o lines.png
-qorona qmap       icarus.qor -o hcs_map.png
-```
+## Field lines, Q-maps and other commands
 
-## Views
-
-The default view is from 1 AU in the solar equatorial plane, at longitude 0 of the solution frame.
-It uses the [perspective camera](camera.md#two-cameras) with a field of view of 92.16 degrees, the
-width of a [PUNCH](punch.md) mosaic:
+All Qorona commands except `euv` work with heliospheric solutions. `euv` needs a coronal solution,
+because a heliospheric solution starts far above the EUV corona. For example, you can create a
+[field-line view](products/fieldlines.md) directly from a snapshot, or a [Q-map](products/qmaps.md)
+from a volume generated with `build` (see the [EUHFORIA quick start](euhforia.md#quick-start)):
 
 ```bash
-qorona wl data/icarus_snapshot.vtu -o wl_1au.png
+qorona fieldlines snapshot.vts -o lines.png
+qorona qmap       euhforia.qor -o qmap.png
 ```
-
-For the view from Earth at the snapshot time, add `--observer earth` and the
-[run settings](#icarus-run-settings) of the run:
-
-```bash
-qorona wl data/icarus_snapshot.vtu -o wl_earth.png --observer earth \
-    --magnetogram-time 2025-09-10T00:04:00 --relaxation 0
-```
-
-The top-down view looks down from solar north, so the equatorial plane fills the frame. The
-heliospheric current sheet and the streamer belt show face-on, as spiral arms. This view uses the
-orthographic camera:
-
-```bash
-qorona run data/icarus_snapshot.vtu -o hcs_qperp.png --projection orthographic
-```
-
-`--fov` needs `--projection orthographic`. Set the width of the default view with `--fov-deg`.
-
-## Icarus run settings
-
-An Icarus snapshot is in the Icarus frame: a frame that turns with the Sun, with a sidereal period
-of 24.47 days. The run settings give the position of Earth in this frame at the snapshot time.
-
-Give the run settings instead of `--timestamp` and `--frame`. These features need them:
-`--observer`, `wl --punch-l3`, `--export fits`, `fieldlines --export sunjson` and `export-lines`.
-Qorona reads the snapshot time from the `TIME` field of the `.vtu` file. The
-[Earth view](#views) above is an example.
-
-| Flag | Value |
-|------|-------|
-| `--par` | The `.par` file of the run. Qorona reads `magnetogram_time`, `relaxation`, `cme_insertion` and `delta_phi`. |
-| `--magnetogram-time` | The UTC time of the magnetogram of the run. Without `--par`, the CME insertion delay and `delta_phi` are 0. |
-| `--relaxation` | The days of relaxation before the magnetogram time. Use 0 if the run starts at the magnetogram time. There is no default. |
-
-- If you have the `.par` file, use `--par`. `--magnetogram-time` and `--relaxation` override its
-  values.
-- For a `.qor` volume, give the run settings to `build`. `render` reads them from the volume.
-- The run summary shows the snapshot time. Make sure that it is the time you expect.
 
 ## The solution category
 
-Each solution has a **category**, `corona` or `heliosphere`. COCONUT and MAS are coronal; Icarus
-is heliospheric. The category sets the internal shell and the render defaults. `info` shows the
-category, and each run records it in its provenance.
+Each solution has a **category**: `corona` or `heliosphere`. COCONUT and MAS are coronal models,
+while EUHFORIA and Icarus are heliospheric models. The category determines the radial range of the
+[Q⊥ volume](qperp-volume.md) (`--inner-radius`, `--outer-radius`) and the render defaults. `info`
+displays the category, and each run records it in its [provenance](qperp-volume.md#the-qor-file).
 
 ## Defaults that follow the scale
 
-For a coronal solution, the parameters that depend on scale have fixed defaults. For a heliospheric
-solution, they come from the inner and outer boundaries of the solution. The last column gives the
-values for a sample with a domain from 21.5 to 231.5 solar radii:
+For coronal solutions, scale-dependent parameters have fixed defaults. For heliospheric solutions,
+these defaults are derived from the solution's inner and outer boundaries. The last column shows
+the values for a sample domain extending from 21.5 to 231.5 solar radii:
 
-| Parameter | Coronal default | Heliospheric default | On the 21.5-231.5 sample |
+| Parameter | Coronal default | Heliospheric default | On the 21.5–231.5 sample |
 |-----------|-----------------|----------------------|--------------------------|
-| Internal shell (`--inner-radius` / `--outer-radius`) | 1.0 / 12.5 | the native radial extent | 21.5 / 231.5 |
+| Radial range (`--inner-radius` / `--outer-radius`) | 1.0 / 12.5 | the native radial extent | 21.5 / 231.5 |
 | Camera (`--projection`) | orthographic | perspective, observer at 1 AU | perspective |
-| Camera field of view | `--fov 12.5` (`wl` 10) (solar radii) | `--fov-deg 92.16`, ARC | 92.16 degrees |
-| Line-of-sight step (`--step`) | 0.02 | 2 x outer radius / 1250 | ~0.37 |
+| Camera field of view | `--fov 12.5` solar radii (10 for `wl`) | `--fov-deg 92.16` degrees, ARC projection | 92.16 degrees |
+| Line-of-sight step (`--step`) | 0.02 | 2 × outer radius / 1250 | ~0.37 |
 | Render occulter (`--r-occult`, `render`/`run`) | 1.0 | inner radius | 21.5 |
-| White-light occulter (`--r-occult`, `wl`) | 1.02 | 1.02 x inner radius | ~21.9 |
-| Q-map shell (`--radius`, `qmap`) | 3.0 | 3 x inner radius | 64.5 |
-| Camera latitude (`--latitude`) | 0 (edge-on) | 0 (solar equatorial plane), or B0 with `--observer earth` | 0 |
-| White-light vignette (`--vignette`) | newkirk (adaptive for COCONUT) | newkirk | newkirk |
+| White-light occulter (`--r-occult`, `wl`) | 1.02 | 1.02 × inner radius | ~21.9 |
+| Q-map shell (`--radius`, `qmap`) | 3.0 | 3 × inner radius | 64.5 |
+| Camera latitude (`--latitude`) | 0 (solar equatorial plane) | 0 (solar equatorial plane), or Earth's latitude B0 with `--observer earth` | 0 |
+| White-light vignette (`--vignette`) | newkirk (COCONUT: adaptive) | newkirk | newkirk |
 
-- Radii are in solar radii.
-- With `--projection orthographic`, a heliospheric solution uses `--fov` 2 x outer radius (463 on
-  the sample), a step of `--fov` / 1250, and latitude 90.
+- Radii, steps and `--fov` values are in solar radii.
+- With `--projection orthographic`, a heliospheric solution uses an `--fov` of 2 × the outer radius
+  (463 for the sample), a step of `--fov` / 1250, and a latitude of 90 degrees: the top-down view.
 - Explicit flags override these defaults for both categories.
-- The run writes the values in use on the image and in the provenance.
+- Each run records the values used on the image and in its provenance.
 
-The white-light occulter is just above the inner boundary, so it covers the empty region below the
-data. At heliospheric distances:
+The white-light occulter sits just above the inner boundary and hides the empty region below the
+data.
 
-- the default `newkirk` vignette keeps a gentle outward fade;
-- `--vignette adaptive` increases the contrast of the structures;
-- `--vignette none` keeps the raw frame with a log stretch.
+For the white-light [display treatments](products/white-light.md#display-treatments) at
+heliospheric distances:
+
+- The default `newkirk` vignette keeps a gentle outward decrease in brightness.
+- `--vignette adaptive` increases the contrast of structures.
+- `--vignette none` preserves the raw frame with a log stretch.

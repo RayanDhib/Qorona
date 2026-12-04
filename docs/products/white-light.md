@@ -49,7 +49,8 @@ density.
 The raw frames are in mean solar brightness (MSB) for every supported model.
 
 The electron density is `nₑ = ρ / (μ m_p)`, with `μ` the mean molecular weight of the model.
-`--mean-molecular-weight` overrides the default `μ` of the model: COCONUT 1.27, MAS 1, Icarus 1.
+`--mean-molecular-weight` overrides the default `μ` of the model: COCONUT 1.27, MAS 1, EUHFORIA 1,
+Icarus 1.
 
 - The MSB values are in the `npz` export and in the `PB` and `TOTAL` extensions of the FITS
   export. The PNG and the FITS primary image are display frames.

@@ -157,11 +157,11 @@ def compute_squashing(
     seeds = np.ascontiguousarray(seeds, dtype=np.float64)
     if seeds.ndim != 2 or seeds.shape[1] != 3:
         raise ValueError(f"seeds must have shape (n, 3), got {seeds.shape}")
-    inside = field.domain.in_domain(seeds)
+    inside = field.domain.in_shell(seeds)
     if not inside.all():
         n_outside = int((~inside).sum())
         raise ValueError(
-            f"{n_outside} of {len(seeds)} seeds lie outside the field domain "
+            f"{n_outside} of {len(seeds)} seeds lie outside the field shell "
             f"[{field.domain.inner_radius}, {field.domain.outer_radius}] R_sun"
         )
     n = len(seeds)

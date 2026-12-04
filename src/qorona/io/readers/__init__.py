@@ -13,6 +13,7 @@ from pathlib import Path
 from qorona.io.native import NativeSolution
 from qorona.io.readers.base import SolutionReader
 from qorona.io.readers.coconut import CFmeshReader, CoconutTecplotReader
+from qorona.io.readers.euhforia import EuhforiaVtsReader
 from qorona.io.readers.icarus import IcarusVtuReader
 from qorona.io.readers.mas import MasHdf5Reader, MasHdfReader
 
@@ -21,6 +22,7 @@ _READERS: list[type[SolutionReader]] = [
     CoconutTecplotReader,
     MasHdfReader,
     MasHdf5Reader,
+    EuhforiaVtsReader,
     IcarusVtuReader,
 ]
 
@@ -112,6 +114,32 @@ def category_of(model: str | None) -> str:
     return "corona"
 
 
+def frame_of(model: str | None) -> str | None:
+    """Return the heliographic frame that ``model`` fixes, or ``None`` (the user declares it).
+
+    The registry-level companion of :func:`category_of` for the frame default; an unknown or
+    unresolved model gives ``None``.
+    """
+    if model is not None:
+        for reader in _READERS:
+            if reader.model == model.lower():
+                return reader.frame
+    return None
+
+
+def recorded_timestamp(path: str | Path, *, model: str | None = None) -> str | None:
+    """Return the UTC ISO-8601 snapshot time that the file at ``path`` records, or ``None``.
+
+    ``None`` also when no registered reader recognises the file. Reads the path only, not the
+    payload.
+    """
+    try:
+        reader = _select_reader(Path(path), model)
+    except (ValueError, OSError):
+        return None
+    return reader.recorded_timestamp(path)
+
+
 def read_solution(
     path: str | Path,
     *,
@@ -148,7 +176,9 @@ __all__ = [
     "SolutionReader",
     "available_models",
     "category_of",
+    "frame_of",
     "read_solution",
+    "recorded_timestamp",
     "register_reader",
     "resolve_model",
 ]

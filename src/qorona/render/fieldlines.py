@@ -44,6 +44,7 @@ from qorona.accel import apply_workers
 from qorona.console import status
 from qorona.field.base import Field
 from qorona.geometry.camera import Camera, PerspectiveCamera
+from qorona.geometry.coordinates import outside_colatitude_band
 from qorona.trace import (
     DEFAULT_TURN_GUARD,
     Endpoint,
@@ -593,6 +594,8 @@ def _magnetogram_disk(
     For each disk pixel the near-side intersection of its line of sight with the inner sphere is
     found, ``B·r̂`` sampled there from the data, and mapped through a diverging red (outward) / white
     (quiet) / blue (inward) scale saturated at the |B_r| percentile :data:`_MAGNETOGRAM_PERCENTILE`.
+    A surface point beyond a colatitude edge of the domain has no data: it takes the plain occulter
+    colour, and the percentile uses the points inside only.
     """
     height, width = camera.pixels
     alpha = _disk_alpha(camera, inner_radius)
@@ -615,7 +618,13 @@ def _magnetogram_disk(
 
     b = field.sample(surface, gradient=False).b
     b_radial = np.sum(b * surface, axis=1) / norm[:, 0]
-    scale = float(np.percentile(np.abs(b_radial), _MAGNETOGRAM_PERCENTILE))
+    no_data = outside_colatitude_band(surface, field.domain.colatitude_extent)
+    b_radial_known = b_radial[~no_data]
+    scale = (
+        float(np.percentile(np.abs(b_radial_known), _MAGNETOGRAM_PERCENTILE))
+        if b_radial_known.size
+        else 0.0
+    )
     if not (scale > 0.0 and np.isfinite(scale)):  # degenerate |B_r| scale
         scale = 1.0
     signed = np.clip(b_radial / scale, -1.0, 1.0)
@@ -626,6 +635,7 @@ def _magnetogram_disk(
         + np.array(_FIELD_OUTWARD) * outward
         + np.array(_FIELD_INWARD) * inward
     )
+    rgb[no_data] = _FLAT_DISK_COLOUR
 
     colour = np.zeros((height, width, 3))
     colour[inside] = rgb * alpha[inside][:, None]

@@ -80,6 +80,10 @@ class JitField(NamedTuple):
     char_const
         The dipole's constant CFL cell metric ``_CHARACTERISTIC_FRACTION·(R_S - R_⊙)`` (dipole
         only; the grid computes its metric per point).
+    cos_theta_min, cos_theta_max
+        Cosines of the colatitude edges of the domain, for the latitude boundary test
+        ``z > r·cos_theta_min or z < r·cos_theta_max``. A domain that reaches the poles carries
+        :data:`~qorona.geometry.WHOLE_SPHERE_COSINES`, which the test never reaches.
     """
 
     kind: int
@@ -94,6 +98,8 @@ class JitField(NamedTuple):
     moment: float
     background: float
     char_const: float
+    cos_theta_min: float
+    cos_theta_max: float
 
 
 class JitGrid(NamedTuple):
@@ -115,6 +121,9 @@ class JitGrid(NamedTuple):
         Radial spacing endpoints (the inner/outer node radii), for the radial index map.
     exponent
         Power-law spacing exponent (``1.0`` for the other laws).
+    cos_theta_min, cos_theta_max
+        Cosines of the colatitude edges of the domain the grid holds data for (see
+        :class:`JitField`); :data:`~qorona.geometry.WHOLE_SPHERE_COSINES` when it reaches the poles.
     """
 
     n_r: int
@@ -124,6 +133,8 @@ class JitGrid(NamedTuple):
     r_inner: float
     r_outer: float
     exponent: float
+    cos_theta_min: float
+    cos_theta_max: float
 
 
 class GpuMemoryBudget(NamedTuple):

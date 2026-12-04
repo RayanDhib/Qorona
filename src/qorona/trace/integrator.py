@@ -38,6 +38,7 @@ import numpy as np
 from qorona.accel import HAVE_CUDA, HAVE_NUMBA, resolve_device
 from qorona.console import print_success, progress_bar
 from qorona.field.base import Field
+from qorona.geometry import outside_colatitude_band
 from qorona.trace.boundaries import _classify_crossings, _localize_foot
 from qorona.trace.fieldline import DEFAULT_TURN_GUARD, Endpoint, FieldLines, TurnGuard
 
@@ -230,8 +231,14 @@ def _integrate_batch(
 
     Each line carries its own ``(arc_length, step)`` and accept/reject decision; one batched RHS
     evaluation per stage gathers only the active lanes. A line terminates by landing a foot on a
-    boundary sphere (clean), by reaching an exact null (non-finite derivative), or by a resource
-    guard (step underflow / ``max_steps``); the terminal state of an aborted line is ``NaN``.
+    boundary sphere (clean), by reaching an exact null (non-finite derivative), by a resource
+    guard (step underflow / ``max_steps``), or at a colatitude edge of the domain; the terminal
+    state of an aborted line is ``NaN``.
+
+    At a colatitude edge (:attr:`~qorona.field.base.Domain.colatitude_extent`), a line seeded
+    beyond the edge ends at once, and a line whose accepted step ends beyond it ends at its last
+    point inside, both as :attr:`Endpoint.LATERAL`. A step that crosses a sphere lands its foot
+    first; a foot beyond the edge also ends the line as :attr:`Endpoint.LATERAL`.
 
     Parameters
     ----------
@@ -281,6 +288,7 @@ def _integrate_batch(
     n_lines = state0.shape[0]
     inner_radius = field.domain.inner_radius
     outer_radius = field.domain.outer_radius
+    extent = field.domain.colatitude_extent
 
     state = state0.copy()
     arc_length = np.zeros(n_lines)
@@ -293,15 +301,21 @@ def _integrate_batch(
     # hold but not grow, which damps oscillation on QSL-grazing lines.
     rejected_last = np.zeros(n_lines, dtype=bool)
 
+    terminal_state = np.full_like(state0, np.nan)
+    ends = np.zeros(n_lines, dtype=np.int8)
+    lengths = np.zeros(n_lines)
+
+    # A seed beyond a colatitude edge ends at once, with no step taken.
+    if extent is not None:
+        beyond_seed = active & outside_colatitude_band(state0[:, :3], extent)
+        ends[beyond_seed] = Endpoint.LATERAL
+        active[beyond_seed] = False
+
     # FSAL k1, carried across steps; recomputed only when a lane commits to a new point.
     derivative = np.full_like(state0, np.nan)
     seeds_idx = np.flatnonzero(active)
     if seeds_idx.size:
         derivative[seeds_idx] = rhs(state0[seeds_idx], seeds_idx)
-
-    terminal_state = np.full_like(state0, np.nan)
-    ends = np.zeros(n_lines, dtype=np.int8)
-    lengths = np.zeros(n_lines)
     paths: list[list[np.ndarray]] | None = (
         [[state0[i, :3].copy()] for i in range(n_lines)] if store_path else None
     )
@@ -335,6 +349,16 @@ def _integrate_batch(
 
         end_radius = np.sqrt(np.sum(new_state[:, :3] ** 2, axis=1))
         crossed, target_radius, code = _classify_crossings(end_radius, inner_radius, outer_radius)
+        # An accepted step that stays in the shell but ends beyond a colatitude edge ends the line
+        # at its current point (no commit).
+        beyond = np.zeros(idx.size, dtype=bool)
+        if extent is not None:
+            beyond = accepted & ~crossed & outside_colatitude_band(new_state[:, :3], extent)
+            if beyond.any():
+                beyond_idx = idx[beyond]
+                ends[beyond_idx] = Endpoint.LATERAL
+                lengths[beyond_idx] = arc_length[beyond_idx]
+                active[beyond_idx] = False
 
         # The PI base factor fac·err**(-_ALPHA), shared by the accept and reject step updates.
         # The errstate covers the err = 0 divide (factor to infinity, clipped to the growth
@@ -343,7 +367,7 @@ def _integrate_batch(
             base_factor = _SAFETY * err ** (-_ALPHA)
 
         # Accepted and still inside: commit, advance arc length, and hand the FSAL stage forward.
-        commit = accepted & ~crossed
+        commit = accepted & ~crossed & ~beyond
         if commit.any():
             committed = idx[commit]
             # B̂_prev · B̂_new across the step (the position block of the FSAL derivative, still the
@@ -414,10 +438,19 @@ def _integrate_batch(
             lengths[land_idx] = arc_length[land_idx] + theta_star * step_land
             ends[land_idx] = code[landed]
             active[land_idx] = False
+            foot_kept = np.ones(land_idx.size, dtype=bool)
+            if extent is not None:
+                # A foot beyond a colatitude edge: the line left through the edge first.
+                foot_kept = ~outside_colatitude_band(terminal_state[land_idx, :3], extent)
+                lost = land_idx[~foot_kept]
+                terminal_state[lost] = np.nan
+                lengths[lost] = arc_length[lost]
+                ends[lost] = Endpoint.LATERAL
             if paths is not None:
                 feet = terminal_state[land_idx, :3]
                 for local, line in enumerate(land_idx):
-                    paths[line].append(feet[local].copy())
+                    if foot_kept[local]:
+                        paths[line].append(feet[local].copy())
 
         # Rejected: shrink the step (drop the PI memory term, cap at no-growth) and guard underflow.
         rejected = ~accepted
@@ -727,11 +760,11 @@ def trace_field_lines(
     if seeds.ndim != 2 or seeds.shape[1] != 3:
         raise ValueError(f"seeds must have shape (n, 3), got {seeds.shape}")
 
-    inside = field.domain.in_domain(seeds)
+    inside = field.domain.in_shell(seeds)
     if not inside.all():
         n_outside = int((~inside).sum())
         raise ValueError(
-            f"{n_outside} of {len(seeds)} seeds lie outside the field domain "
+            f"{n_outside} of {len(seeds)} seeds lie outside the field shell "
             f"[{field.domain.inner_radius}, {field.domain.outer_radius}] R_sun"
         )
     n = len(seeds)

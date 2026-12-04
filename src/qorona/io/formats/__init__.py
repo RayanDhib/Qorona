@@ -11,6 +11,15 @@ COOLFluiD model).
 from __future__ import annotations
 
 from qorona.io.formats.tecplot import ParsedTecplot, parse_tecplot
+from qorona.io.formats.vts import ParsedVts, parse_vts
 from qorona.io.formats.vtu import ParsedVtu, VtuPiece, parse_vtu
 
-__all__ = ["ParsedTecplot", "ParsedVtu", "VtuPiece", "parse_tecplot", "parse_vtu"]
+__all__ = [
+    "ParsedTecplot",
+    "ParsedVts",
+    "ParsedVtu",
+    "VtuPiece",
+    "parse_tecplot",
+    "parse_vts",
+    "parse_vtu",
+]

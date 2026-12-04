@@ -165,24 +165,34 @@ def _grid_config_spacing(grid_cfg: GridConfig) -> RadialSpacing:
     return _spacing(grid_cfg.spacing, inner, outer)
 
 
-def _field_grid(grid_cfg: GridConfig) -> SphericalGrid:
-    """Build the internal **field** grid (the tracer/interpolant grid) from ``grid_cfg``."""
+def _field_grid(
+    grid_cfg: GridConfig, colatitude_extent: tuple[float, float] | None = None
+) -> SphericalGrid:
+    """Build the internal **field** grid (the tracer/interpolant grid) from ``grid_cfg``, with
+    the solution's ``colatitude_extent`` (``None`` for a domain that reaches the poles)."""
     return SphericalGrid(
         spacing=_grid_config_spacing(grid_cfg),
         n_r=grid_cfg.n_r,
         n_theta=grid_cfg.n_theta,
         n_phi=grid_cfg.n_phi,
+        colatitude_extent=colatitude_extent,
     )
 
 
-def _volume_grid(grid_cfg: GridConfig, resolution_factor: int) -> SphericalGrid:
+def _volume_grid(
+    grid_cfg: GridConfig,
+    resolution_factor: int,
+    colatitude_extent: tuple[float, float] | None = None,
+) -> SphericalGrid:
     """Build the **volume** grid: the field grid's node counts scaled by ``resolution_factor``,
-    sharing the spacing law and radii so it sits on the same shell at a finer pitch."""
+    sharing the spacing law, radii and colatitude extent so it sits on the same domain at a finer
+    pitch."""
     return SphericalGrid(
         spacing=_grid_config_spacing(grid_cfg),
         n_r=grid_cfg.n_r * resolution_factor,
         n_theta=grid_cfg.n_theta * resolution_factor,
         n_phi=grid_cfg.n_phi * resolution_factor,
+        colatitude_extent=colatitude_extent,
     )
 
 
@@ -453,7 +463,7 @@ def build_field(
     if input_cfg.mean_molecular_weight is not None:
         solution.metadata.mean_molecular_weight = input_cfg.mean_molecular_weight
     grid_cfg = _resolve_grid(grid_cfg, solution)
-    grid = _field_grid(grid_cfg)
+    grid = _field_grid(grid_cfg, solution.colatitude_extent)
     resampler_name = _resolve_resampler(grid_cfg.resampler, solution)
     resampler: Resampler
     if resampler_name == "knn-mls":
@@ -503,7 +513,8 @@ def build_volume(
             inner_radius=float(field.grid.radii[0]),
             outer_radius=float(field.grid.radii[-1]),
         )
-    grid = _volume_grid(grid_cfg, volume_cfg.resolution_factor)
+    extent = field.grid.colatitude_extent if isinstance(field, SampledField) else None
+    grid = _volume_grid(grid_cfg, volume_cfg.resolution_factor, extent)
     common: dict[str, Any] = {
         "rtol": volume_cfg.rtol,
         "cfl": volume_cfg.cfl,
@@ -1461,9 +1472,10 @@ def _grid_spec(grid: SphericalGrid) -> dict[str, Any]:
     The inner/outer radii are taken from the first and last node radii rather than read off the
     spacing object, so every spacing law serializes the same way regardless of its own fields. The
     exponent applies only to the power law; ``getattr`` defaults it to 2.0 for laws that lack one.
+    The colatitude extent is written only when the grid has one.
     """
     spacing = grid.spacing
-    return {
+    spec: dict[str, Any] = {
         "spacing": _SPACING_NAMES[type(spacing)],
         "inner": float(grid.radii[0]),
         "outer": float(grid.radii[-1]),
@@ -1472,6 +1484,9 @@ def _grid_spec(grid: SphericalGrid) -> dict[str, Any]:
         "n_theta": grid.n_theta,
         "n_phi": grid.n_phi,
     }
+    if grid.colatitude_extent is not None:
+        spec["colatitude_extent"] = [float(edge) for edge in grid.colatitude_extent]
+    return spec
 
 
 def _grid_from_spec(spec: dict[str, Any]) -> SphericalGrid:
@@ -1482,11 +1497,13 @@ def _grid_from_spec(spec: dict[str, Any]) -> SphericalGrid:
         float(spec["outer"]),
         float(spec.get("exponent", 2.0)),
     )
+    extent = spec.get("colatitude_extent")
     return SphericalGrid(
         spacing=spacing,
         n_r=int(spec["n_r"]),
         n_theta=int(spec["n_theta"]),
         n_phi=int(spec["n_phi"]),
+        colatitude_extent=(float(extent[0]), float(extent[1])) if extent is not None else None,
     )
 
 

@@ -112,7 +112,7 @@ from qorona.io.output import (
     write_outputs,
     write_qmap,
 )
-from qorona.io.readers import category_of, resolve_model
+from qorona.io.readers import category_of, frame_of, recorded_timestamp, resolve_model
 from qorona.io.readers.icarus import read_icarus_par, snapshot_time
 from qorona.radiation.punch_l3 import PunchL3Result
 from qorona.radiation.response import ABUNDANCE_SETS, CHANNELS
@@ -140,8 +140,9 @@ _WL_DEFAULT_FOV = 10.0
 #: fast and the movie file stays small; ``--width`` / ``--height`` override it.
 _MOVIE_DEFAULT_DIMENSION = 512
 
-#: Default body treatment of a ``rotate q`` movie: the composite view, whose filled disk shows the
-#: near-side structure turn with the corona; ``--occult`` overrides it.
+#: Default body treatment of a ``rotate q`` movie of a coronal volume: the composite view, whose
+#: filled disk shows the near-side structure turn with the corona. A heliospheric volume keeps the
+#: ``render`` default. ``--occult`` overrides both.
 _MOVIE_OCCULT = "composite"
 
 
@@ -264,7 +265,7 @@ _composition_option = option(
     section="Input",
     advanced=True,
     help="Mean molecular weight μ of the model, in p = 2 rho k T/(μ m_H); the electron density is "
-    "rho/(μ m_p) (default: the model's own, COCONUT 1.27, MAS 1, Icarus 1).",
+    "rho/(μ m_p) (default: the model's own, COCONUT 1.27, MAS 1, EUHFORIA 1, Icarus 1).",
 )
 #: The run settings of an Icarus input. Icarus snapshots are in a frame that turns with the Sun;
 #: these settings anchor it, so the observer and the FITS export can be placed.
@@ -1033,8 +1034,8 @@ _brightness_options = _compose(
         section="Brightness",
         help="Units of the raw frames (npz and the FITS PB/TOTAL extensions): auto gives "
         "absolute mean solar brightness (MSB, as PUNCH) when the reader knows the density's "
-        "physical unit (COCONUT, MAS, Icarus), else relative; relative always gives relative "
-        "frames (default auto).",
+        "physical unit (COCONUT, MAS, EUHFORIA, Icarus), else relative; relative always gives "
+        "relative frames (default auto).",
     ),
     option(
         "--vignette",
@@ -1455,6 +1456,20 @@ def _apply_icarus_run(kw: dict[str, Any]) -> None:
         )
     kw["timestamp"] = ephemeris.icarus_epoch(run, time_hours)
     kw["icarus_run"] = run
+
+
+def _apply_model_defaults(kw: dict[str, Any]) -> None:
+    """Fill ``--frame`` and ``--timestamp`` from the input model when the user does not give them.
+
+    A model that fixes its frame gives the frame (EUHFORIA: Stonyhurst), and a file that records
+    its snapshot time gives the timestamp (EUHFORIA: the file name). A flag that the user gives
+    always wins.
+    """
+    model = resolve_model(kw["input_path"], model=kw.get("model"))
+    if kw.get("frame") is None:
+        kw["frame"] = frame_of(model)
+    if kw.get("timestamp") is None:
+        kw["timestamp"] = recorded_timestamp(kw["input_path"], model=kw.get("model"))
 
 
 def _solution_frame(kw: dict[str, Any]) -> SolutionFrame:
@@ -2144,8 +2159,13 @@ def _prepare_render(
     frame: str | None,
     workers: int | None,
     default_dimension: int = _DEFAULT_DIMENSION,
+    corona_occult: str | None = None,
 ) -> _RenderJob:
-    """Load a built volume and resolve the ``render`` configs and the start camera."""
+    """Load a built volume and resolve the ``render`` configs and the start camera.
+
+    ``corona_occult`` replaces the ``--occult`` default for a coronal volume when the flag is
+    absent; a heliospheric volume keeps the ``render`` default.
+    """
     weighting_cfg = _weighting_config(kw)
     render_cfg = _render_config(kw, workers)
     output_cfg = _output_config(kw, output_path)
@@ -2166,6 +2186,8 @@ def _prepare_render(
     # The volume renders as built, so the category is the one recorded in its provenance (old
     # volumes default to corona).
     category = build_prov.get("input", {}).get("category", "corona")
+    if corona_occult is not None and kw.get("occult") is None and category == "corona":
+        render_cfg = replace(render_cfg, occult=corona_occult)
     camera_cfg = _camera_config(
         kw,
         category=category,
@@ -2298,6 +2320,7 @@ def _prepare_brightness(
     from_volume = zipfile.is_zipfile(input_path)
     if not from_volume:
         _apply_icarus_run(kw)
+        _apply_model_defaults(kw)
     _punch_l3_gate(kw)
     output_cfg = _output_config(kw, output_path)
     # For a raw solution the --observer and FITS timestamp gates fire here, before the expensive
@@ -2605,6 +2628,7 @@ def build(
     """
     kw["input_path"] = input_path
     _apply_icarus_run(kw)
+    _apply_model_defaults(kw)
     kw["device"] = device
     show_progress = not quiet
     input_cfg = _input_config(kw)
@@ -2813,6 +2837,7 @@ def run(
     """
     kw["input_path"] = input_path
     _apply_icarus_run(kw)
+    _apply_model_defaults(kw)
     kw["device"] = device
     show_progress = not quiet
     input_cfg = _input_config(kw)
@@ -2899,6 +2924,8 @@ def info(input_path: Path, quiet: bool, **kw: Any) -> None:
 
     from qorona.io import read_solution
 
+    kw["input_path"] = input_path
+    _apply_model_defaults(kw)
     reader_kwargs: dict[str, Any] = {}
     if kw.get("variables"):
         reader_kwargs["variables"] = tuple(kw["variables"].split(","))
@@ -2980,6 +3007,7 @@ def fieldlines(
     """
     kw["input_path"] = input_path
     _apply_icarus_run(kw)
+    _apply_model_defaults(kw)
     show_progress = not quiet
     input_cfg = _input_config(kw)
     grid_cfg = _grid_config(kw)
@@ -3067,6 +3095,7 @@ def export_lines(
     """
     kw["input_path"] = input_path
     _apply_icarus_run(kw)
+    _apply_model_defaults(kw)
     show_progress = not quiet
     input_cfg = _input_config(kw)
     grid_cfg = _grid_config(kw)
@@ -3307,7 +3336,7 @@ def rotate() -> None:
 @_volume_override_options
 @_camera_options(_MOVIE_DEFAULT_DIMENSION)
 @_weighting_options
-@_render_options(_MOVIE_OCCULT)
+@_render_options(f"{_MOVIE_OCCULT} for a coronal volume, eclipse for a heliospheric one")
 @_render_precision_option
 @_annotate_options
 @_movie_options
@@ -3326,12 +3355,11 @@ def rotate_q(
 ) -> None:
     """Make a 360° movie of the Q⊥ render of a built volume (the `render` product).
 
-    The movie shows the composite view by default: the eclipse view with the disk filled by the
-    near-limb view. `--occult eclipse` gives the eclipse view.
+    For a coronal volume the movie shows the composite view by default: the eclipse view with the
+    disk filled by the near-limb view. A heliospheric volume shows the eclipse view. `--occult`
+    chooses the view.
     """
     kw["device"] = device
-    if kw.get("occult") is None:
-        kw["occult"] = _MOVIE_OCCULT
     movie_cfg = _movie_config(kw, output_path)
     job = _prepare_render(
         volume_path,
@@ -3341,6 +3369,7 @@ def rotate_q(
         frame=frame,
         workers=workers,
         default_dimension=_MOVIE_DEFAULT_DIMENSION,
+        corona_occult=_MOVIE_OCCULT,
     )
     _rotate(job, movie_cfg, show_progress=not quiet, header="rotate q")
 

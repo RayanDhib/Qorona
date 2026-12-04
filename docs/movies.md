@@ -14,7 +14,7 @@ qorona rotate euv data/coconut_corona.CFmesh.xz -o data/rotation-euv.mp4 \
 
 | Command | Product | Input |
 |---------|---------|-------|
-| `rotate q` | [Squashing-factor render](products/squashing-factor.md), composite view by default | A `.qor` volume |
+| `rotate q` | [Squashing-factor render](products/squashing-factor.md), [composite occultation](products/squashing-factor.md#occultation-modes) by default (eclipse for a heliospheric volume) | A `.qor` volume |
 | `rotate wl` | [White-light imaging](products/white-light.md) | A solution file or a `.qor` volume |
 | `rotate euv` | [EUV imaging](products/euv.md) | A solution file |
 

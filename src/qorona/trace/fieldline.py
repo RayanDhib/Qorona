@@ -54,6 +54,10 @@ class Endpoint(IntEnum):
     """The sharp-turn guard fired: the line made a single sharp turn in the outer corona where
     ``|B|`` is weak, a grid-locked staircase deflection at a null, distinct from the thrashing the
     stall guard catches. Stopped without a clean foot; foot is ``NaN``."""
+    LATERAL = 6
+    """Left the domain through a colatitude edge (a domain that does not reach the poles), or was
+    seeded beyond one. The line ends at its last accepted point inside the domain; it has no foot
+    (``NaN``) and no squashing factor."""
 
 
 @dataclass(frozen=True)
@@ -160,7 +164,7 @@ class FieldLines:
 
     @property
     def is_incomplete(self) -> np.ndarray:
-        """``(n,)`` bool: an end aborted before landing (null or resource guard); no valid Q⊥.
+        """``(n,)`` bool: an end aborted before landing (a guard, or a colatitude edge); no Q⊥.
 
         The exact complement of :attr:`is_complete`, so ``{is_closed, is_open, is_incomplete}``
         partition every line into mutually exclusive, exhaustive classes.
@@ -185,20 +189,31 @@ class FieldLines:
         weak-field outer null); a finer diagnostic within :attr:`is_incomplete` (implies it)."""
         return (self.ends == Endpoint.DEFLECTED).any(axis=1)
 
+    @property
+    def is_lateral(self) -> np.ndarray:
+        """``(n,)`` bool: an end left the domain through a colatitude edge; a finer diagnostic
+        within :attr:`is_incomplete` (implies it)."""
+        return (self.ends == Endpoint.LATERAL).any(axis=1)
+
     def summary(self) -> str:
         """Return a one-line breakdown of line classifications for end-of-run reporting.
 
         Reads the derived predicates directly (the single source of truth): the two complete
         kinds, closed and open, then the incomplete lines split into those that hit an exact
-        null, those stopped by the stall guard, those stopped by the sharp-turn guard, and
-        those stopped by a resource guard (``max-steps``).
+        null, those stopped by the stall guard, those stopped by the sharp-turn guard, those
+        stopped by a resource guard (``max-steps``), and, when there are any, those that left
+        through a colatitude edge (``lateral``).
         """
         null = self.is_null
         stalled = self.is_stalled
         deflected = self.is_deflected
-        return (
+        lateral = self.is_lateral
+        text = (
             f"{int(self.is_closed.sum())} closed · {int(self.is_open.sum())} open · "
             f"{int(null.sum())} null · {int(stalled.sum())} stalled · "
             f"{int(deflected.sum())} deflected · "
-            f"{int((self.is_incomplete & ~null & ~stalled & ~deflected).sum())} max-steps"
+            f"{int((self.is_incomplete & ~null & ~stalled & ~deflected & ~lateral).sum())} "
+            f"max-steps"
         )
+        n_lateral = int(lateral.sum())
+        return f"{text} · {n_lateral} lateral" if n_lateral else text

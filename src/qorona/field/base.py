@@ -30,6 +30,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from qorona.geometry.coordinates import outside_colatitude_band
+
 
 class OutOfDomainError(ValueError):
     """Raised when a field is sampled outside its domain (a precondition violation).
@@ -42,7 +44,10 @@ class OutOfDomainError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class Domain:
-    """The spherical shell a field is defined on, validated once at construction.
+    """The region a field is defined on: a spherical shell, optionally limited in latitude.
+
+    The inner and outer spheres and, when set, the two colatitude edges are the boundaries of the
+    domain. A traced line ends where it crosses one of them.
 
     Attributes
     ----------
@@ -54,14 +59,18 @@ class Domain:
         Name of the physical coordinate frame the Cartesian axes are aligned with
         (descriptive metadata for downstream camera / WCS handling; not used by the field
         math).
+    colatitude_extent
+        ``(theta_min, theta_max)`` colatitude edges in radians, or ``None`` when the domain
+        reaches the poles. The field is defined beyond the edges as interpolation support only.
     """
 
     inner_radius: float
     outer_radius: float
     frame: str
+    colatitude_extent: tuple[float, float] | None = None
 
-    def in_domain(self, points: np.ndarray) -> np.ndarray:
-        """Return a boolean mask of which ``(..., 3)`` points lie within the shell.
+    def in_shell(self, points: np.ndarray) -> np.ndarray:
+        """Return a boolean mask of which ``(..., 3)`` points lie within the radial shell.
 
         Parameters
         ----------
@@ -76,17 +85,34 @@ class Domain:
         radius = np.sqrt(np.sum(points * points, axis=-1))
         return (radius >= self.inner_radius) & (radius <= self.outer_radius)
 
+    def in_domain(self, points: np.ndarray) -> np.ndarray:
+        """Return a boolean mask of which ``(..., 3)`` points lie within the domain.
+
+        Parameters
+        ----------
+        points
+            ``(..., 3)`` Cartesian coordinates in R☉.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``(...)`` boolean mask, ``True`` inside the shell and within the colatitude extent.
+        """
+        return self.in_shell(points) & ~outside_colatitude_band(points, self.colatitude_extent)
+
     def require_interior(self, points: np.ndarray) -> None:
         """Raise :class:`OutOfDomainError` if any of ``points`` lies outside the shell.
 
-        The opt-in tripwire behind :meth:`Field.sample`'s ``validate`` flag.
+        The opt-in tripwire behind :meth:`Field.sample`'s ``validate`` flag. It tests the shell
+        only: the field is defined beyond the colatitude edges as interpolation support, and a
+        tracer step may sample there before it ends its line.
 
         Parameters
         ----------
         points
             ``(..., 3)`` Cartesian coordinates in R☉.
         """
-        inside = self.in_domain(points)
+        inside = self.in_shell(points)
         if not inside.all():
             n_outside = int((~inside).sum())
             raise OutOfDomainError(
@@ -128,10 +154,11 @@ class Field(ABC):
     diagnostic use and must not be called per integration step.
 
     **Domain precondition.** :meth:`sample` evaluates the field assuming every point lies
-    inside :attr:`domain`; it does *not* guard the boundary in the hot path. Callers test
-    membership with :meth:`Domain.in_domain` and pass only in-domain points (the tracer
-    already carries an active-line mask, and uses the same predicate to detect boundary
-    crossings and trigger foot-landing). Sampling outside the domain returns a meaningless
+    inside the shell of :attr:`domain`; it does *not* guard the boundary in the hot path.
+    Callers test membership with :meth:`Domain.in_shell` and pass only in-shell points (the
+    tracer already carries an active-line mask, and uses the same predicate to detect boundary
+    crossings and trigger foot-landing). Beyond a colatitude edge the field holds interpolation
+    support only; the tracer ends a line there. Sampling outside the domain returns a meaningless
     value (a wrong interpolation off the ghost padding, or a non-finite closed-form value),
     *not* a clean error. Pass ``validate=True`` during development to turn that silent
     precondition into an explicit :class:`OutOfDomainError`.

@@ -17,6 +17,7 @@ import numpy as np
 
 from qorona.accel import JitField
 from qorona.field.base import Domain, Field, FieldSample
+from qorona.geometry import colatitude_band_cosines
 
 _Z_AXIS = np.array([0.0, 0.0, 1.0])
 _IDENTITY = np.eye(3)
@@ -164,6 +165,7 @@ class PfssDipoleField(AnalyticField):
         dipole scalars and the domain radii are needed (``b_padded`` is an unused placeholder, and
         ``char_const`` carries the constant CFL metric :meth:`characteristic_length` returns).
         """
+        cos_min, cos_max = colatitude_band_cosines(self._domain.colatitude_extent)
         return JitField(
             kind=1,
             b_padded=_DIPOLE_PLACEHOLDER,
@@ -177,6 +179,8 @@ class PfssDipoleField(AnalyticField):
             moment=self._dipole_moment,
             background=self._background_field,
             char_const=self._CHARACTERISTIC_FRACTION * (self.r_source - self.r_sun),
+            cos_theta_min=cos_min,
+            cos_theta_max=cos_max,
         )
 
     def flux_function(self, points: np.ndarray) -> np.ndarray:

@@ -78,7 +78,8 @@ qorona render data/coconut_corona.qor -o data/eclipse.png --fov 8 --observer ear
 ## Supported models
 
 **COCONUT** ([COOLFluiD](https://github.com/andrealani/COOLFluiD) `.CFmesh`, Tecplot `.plt`),
-**[MAS](https://www.predsci.com/)** (HDF4, HDF5), and **Icarus** (MPI-AMRVAC heliospheric `.vtu`). See
+**[MAS](https://www.predsci.com/)** (HDF4, HDF5), **EUHFORIA** (heliospheric `.vts`), and **Icarus**
+(MPI-AMRVAC heliospheric `.vtu`). See
 [Supported models](https://rayandhib.github.io/Qorona/getting-started/supported-models/) for the
 formats and the papers of each model.
 

@@ -38,8 +38,8 @@ solution (see [The two frames](punch-details.md#the-two-frames)).
 | `--instrument` | The frame of the PUNCH file: `punch-mosaic` for PAM (polarized mosaic) and CAM (clear mosaic), `punch-nfi` for CNN (clear NFI image). |
 | `--punch-l3` | Subtract the background as PUNCH Level 3 does. The observer is Earth. |
 | `--export fits` | Write the FITS file that the comparison script reads. |
-| `--timestamp`, `--frame` | The time and the frame of a coronal solution. See [Solution time and frame](time-and-frame.md). |
-| `--magnetogram-time`, `--relaxation` | The run settings of an Icarus snapshot, or `--par`. See [Icarus run settings](heliospheric.md#icarus-run-settings). |
+| `--timestamp`, `--frame` | The time and the frame of a coronal solution. EUHFORIA snapshots need neither. See [Solution time and frame](time-and-frame.md). |
+| `--magnetogram-time`, `--relaxation` | The run settings of an Icarus snapshot, or `--par`. See [Icarus run settings](icarus.md#run-settings). |
 
 The model frames must be in mean solar brightness (MSB), the unit of PUNCH. See
 [Brightness units](products/white-light.md#brightness-units).

@@ -170,3 +170,51 @@ def spherical_to_cartesian_vectors(vectors: np.ndarray, points: np.ndarray) -> n
     vy = v_r * sin_theta * sin_phi + v_theta * cos_theta * sin_phi + v_phi * cos_phi
     vz = v_r * cos_theta - v_theta * sin_theta
     return np.stack([vx, vy, vz], axis=-1)
+
+
+#: The cosine limits of a domain that reaches both poles. No point reaches them, so the latitude
+#: test of every backend (``z > r·cos θ_min`` or ``z < r·cos θ_max``) never fires for it.
+WHOLE_SPHERE_COSINES = (2.0, -2.0)
+
+
+def colatitude_band_cosines(extent: tuple[float, float] | None) -> tuple[float, float]:
+    """Return ``(cos θ_min, cos θ_max)`` of a colatitude extent, the form every backend tests.
+
+    Parameters
+    ----------
+    extent
+        ``(theta_min, theta_max)`` colatitude edges in radians, or ``None`` for the whole sphere,
+        which gives :data:`WHOLE_SPHERE_COSINES`.
+
+    Returns
+    -------
+    tuple[float, float]
+        The cosine of the northern edge and the cosine of the southern edge.
+    """
+    if extent is None:
+        return WHOLE_SPHERE_COSINES
+    return float(np.cos(extent[0])), float(np.cos(extent[1]))
+
+
+def outside_colatitude_band(points: np.ndarray, extent: tuple[float, float] | None) -> np.ndarray:
+    """Return a mask, ``True`` where a point lies outside a colatitude extent.
+
+    The test is ``z > r·cos θ_min`` or ``z < r·cos θ_max``, the same arithmetic as the numba and
+    CUDA kernels, so all backends agree at the edge. A point at the origin is inside.
+
+    Parameters
+    ----------
+    points
+        ``(..., 3)`` Cartesian coordinates in R☉.
+    extent
+        ``(theta_min, theta_max)`` colatitude edges in radians, or ``None`` (nothing is outside).
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(...)`` boolean mask.
+    """
+    cos_min, cos_max = colatitude_band_cosines(extent)
+    z = points[..., 2]
+    r = np.sqrt(np.sum(points * points, axis=-1))
+    return (z > r * cos_min) | (z < r * cos_max)

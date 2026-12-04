@@ -61,7 +61,11 @@ from qorona.console import print_success, print_warning, progress_bar, status
 from qorona.field.base import Field
 from qorona.field.interpolation import tricubic
 from qorona.field.sampled import SampledField
-from qorona.geometry import cartesian_to_spherical, spherical_to_cartesian
+from qorona.geometry import (
+    cartesian_to_spherical,
+    outside_colatitude_band,
+    spherical_to_cartesian,
+)
 from qorona.resample.grid import GHOST, SphericalGrid, pad_field, pad_phi, pad_theta
 from qorona.trace import DEFAULT_TURN_GUARD, Endpoint, TurnGuard, trace_field_lines
 
@@ -172,7 +176,7 @@ class QPerpVolume:
     radial_sign_grid: SphericalGrid | None = None
 
     def sample(self, points: np.ndarray) -> np.ndarray:
-        """Return ``(n,)`` interpolated log₁₀ Q⊥ at ``points``; ``NaN`` outside the shell.
+        """Return ``(n,)`` interpolated log₁₀ Q⊥ at ``points``; ``NaN`` outside the domain.
 
         Scalar tricubic on the padded payload, on the field's interpolation kernel but in its
         NaN-tolerant mode (``skip_nan=True``): a non-finite voxel is dropped from the 4x4x4 stencil
@@ -181,7 +185,9 @@ class QPerpVolume:
         where every neighbour is ``NaN`` (or the kept weight cancels to ~0) does the sample return
         ``NaN``. Points outside the radial shell ``[R_inner, R_outer]`` are not interpolated
         (``index_coordinates`` extrapolates off the ghost padding past the grid, returning garbage
-        rather than ``NaN``), so they are masked out explicitly and returned ``NaN``.
+        rather than ``NaN``), so they are masked out explicitly and returned ``NaN``. So are points
+        beyond the colatitude extent of a domain that does not reach the poles: the stencil there
+        would reach back into the domain and extend its values past the edge.
 
         Parameters
         ----------
@@ -191,11 +197,13 @@ class QPerpVolume:
         Returns
         -------
         numpy.ndarray
-            ``(n,)`` log₁₀ Q⊥; ``NaN`` outside the shell or where the local stencil is all ``NaN``.
+            ``(n,)`` log₁₀ Q⊥; ``NaN`` outside the domain or where the local stencil is all ``NaN``.
         """
         points = np.asarray(points, dtype=np.float64)
         radius = np.sqrt(np.sum(points * points, axis=-1))
         inside = (radius >= self.grid.radii[0]) & (radius <= self.grid.radii[-1])
+        if self.grid.colatitude_extent is not None:
+            inside &= ~outside_colatitude_band(points, self.grid.colatitude_extent)
 
         values = np.full(points.shape[0], np.nan)
         if inside.any():
@@ -1482,8 +1490,8 @@ def build_volume_paint(
         # cluster onto a few threads in one static-scheduled launch, leaving a slow tail.
         values = np.empty(len(seeds))
         polarities = np.empty(len(seeds))
-        # closed, open, null, stalled, deflected, max-steps (trace diagnostics).
-        tally = np.zeros(6, dtype=np.int64)
+        # closed, open, null, stalled, deflected, max-steps, lateral (trace diagnostics).
+        tally = np.zeros(7, dtype=np.int64)
 
         def trace_values(chunk: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             lines = trace_field_lines(
@@ -1501,13 +1509,15 @@ def build_volume_paint(
             null = lines.is_null
             stalled = lines.is_stalled
             deflected = lines.is_deflected
+            lateral = lines.is_lateral
             tally[:] += (
                 int(lines.is_closed.sum()),
                 int(lines.is_open.sum()),
                 int(null.sum()),
                 int(stalled.sum()),
                 int(deflected.sum()),
-                int((lines.is_incomplete & ~null & ~stalled & ~deflected).sum()),
+                int((lines.is_incomplete & ~null & ~stalled & ~deflected & ~lateral).sum()),
+                int(lateral.sum()),
             )
             line_values = _combine_feet(_lookup_feet(lines.feet, lines.ends, inner_map, outer_map))
             line_polarity = _combine_polarity(
@@ -1529,10 +1539,11 @@ def build_volume_paint(
         if timings is not None:
             timings["trace"] = time.perf_counter() - stage_start
         if show_progress:
+            lateral_text = f" · {tally[6]} lateral" if tally[6] else ""
             print_success(
                 f"Traced {len(seeds)} field lines: {tally[0]} closed · {tally[1]} open · "
                 f"{tally[2]} null · {tally[3]} stalled · {tally[4]} deflected · "
-                f"{tally[5]} max-steps"
+                f"{tally[5]} max-steps{lateral_text}"
             )
         stage_start = time.perf_counter()
         painted_lines = _paint_lines_jit(

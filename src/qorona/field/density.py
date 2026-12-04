@@ -28,6 +28,7 @@ from astropy import constants
 from astropy import units as u
 
 from qorona.field.interpolation import tricubic
+from qorona.geometry.coordinates import outside_colatitude_band
 from qorona.resample.grid import GHOST, SphericalGrid, pad_field
 
 #: The default mean molecular weight ``μ``, used when the reader declares none. It is also the
@@ -115,12 +116,14 @@ class DensityVolume:
         )
 
     def sample(self, points: np.ndarray) -> np.ndarray:
-        """Return ``(n,)`` interpolated ``Nₑ`` at ``points``; ``0`` outside the shell.
+        """Return ``(n,)`` interpolated ``Nₑ`` at ``points``; ``0`` outside the domain.
 
         A plain scalar tricubic on the padded payload (no NaN handling; the field is dense). Points
-        outside the radial shell ``[R_inner, R_outer]`` are masked rather than interpolated
-        (interpolating there would extrapolate off the ghost padding), so they return ``0``: no
-        plasma is sampled there, contributing nothing to a brightness integral or weight.
+        outside the radial shell ``[R_inner, R_outer]`` or beyond a colatitude edge of the grid's
+        domain are masked rather than interpolated (beyond the shell, interpolating would
+        extrapolate off the ghost padding; beyond an edge, the payload is interpolation support
+        only), so they return ``0``: no plasma is sampled there, contributing nothing to a
+        brightness integral or weight.
 
         Parameters
         ----------
@@ -130,11 +133,13 @@ class DensityVolume:
         Returns
         -------
         numpy.ndarray
-            ``(n,)`` electron density; ``0`` outside the shell.
+            ``(n,)`` electron density; ``0`` outside the domain.
         """
         points = np.asarray(points, dtype=np.float64)
         radius = np.sqrt(np.sum(points * points, axis=-1))
         inside = (radius >= self.grid.radii[0]) & (radius <= self.grid.radii[-1])
+        if self.grid.colatitude_extent is not None:
+            inside &= ~outside_colatitude_band(points, self.grid.colatitude_extent)
 
         values = np.zeros(points.shape[0])
         if inside.any():

@@ -67,6 +67,7 @@ _INNER = int(Endpoint.INNER)
 _OUTER = int(Endpoint.OUTER)
 _NULL = int(Endpoint.NULL)
 _MAX_STEPS = int(Endpoint.MAX_STEPS)
+_LATERAL = int(Endpoint.LATERAL)
 _STALLED = int(Endpoint.STALLED)
 _DEFLECTED = int(Endpoint.DEFLECTED)
 
@@ -817,6 +818,17 @@ def _foot_gap(state: np.ndarray, coeff: np.ndarray, step: float, theta: float, t
 
 
 @cuda.jit(device=True, inline=True, fastmath=_FASTMATH)
+def _outside_band(x: float, y: float, z: float, cos_min: float, cos_max: float) -> bool:
+    """Whether a point lies beyond a colatitude edge: ``z > r·cos_min`` or ``z < r·cos_max``.
+
+    The arithmetic of :func:`~qorona.geometry.outside_colatitude_band`; the whole-sphere sentinels
+    never reach it.
+    """
+    r = math.sqrt(x * x + y * y + z * z)
+    return z > r * cos_min or z < r * cos_max
+
+
+@cuda.jit(device=True, inline=True, fastmath=_FASTMATH)
 def _sign(value: float) -> float:
     """Three-way sign, matching ``numpy.sign`` (``-1``/``0``/``+1``)."""
     if value > 0.0:
@@ -1085,6 +1097,8 @@ def _make_integrate_line(sd: int, mixed: bool = False) -> tuple[Any, Any, Any]:
         moment: float,
         background: float,
         char_const: float,
+        cos_min: float,
+        cos_max: float,
         atol: np.ndarray,
         rtol: float,
         cfl: float,
@@ -1102,9 +1116,12 @@ def _make_integrate_line(sd: int, mixed: bool = False) -> tuple[Any, Any, Any]:
         (the caller pre-fills ``NaN``) for an aborted line. A line-for-line port of the reference
         adaptive loop: PI step control with the no-growth-after-rejection cap, the CFL ceiling, the
         parameter-free null guard, the stall guard (``max_reversals``), the sharp-turn guard
-        (``turn_cos`` / ``turn_radius`` / ``weak_threshold``), inclusive boundary crossing, and
-        dense-output foot-landing.
+        (``turn_cos`` / ``turn_radius`` / ``weak_threshold``), inclusive boundary crossing,
+        dense-output foot-landing, and the colatitude edges (a seed, an accepted step end or a foot
+        beyond one gives ``LATERAL``).
         """
+        if _outside_band(state0[0], state0[1], state0[2], cos_min, cos_max):
+            return _LATERAL, 0.0
         state = cuda.local.array(sd, float64)
         for k in range(sd):
             state[k] = state0[k]
@@ -1228,6 +1245,8 @@ def _make_integrate_line(sd: int, mixed: bool = False) -> tuple[Any, Any, Any]:
                 base_factor = _SAFETY * err ** (-_ALPHA)
 
             if accepted and not crossed:
+                if _outside_band(new_state[0], new_state[1], new_state[2], cos_min, cos_max):
+                    return _LATERAL, arc_length
                 # Bhat_prev . Bhat_new across the step (the position block of the FSAL derivative,
                 # still the previous step's value here, against the new FSAL stage): one dot for
                 # both weak-field guards, taken before the FSAL stage is rolled forward.
@@ -1303,6 +1322,10 @@ def _make_integrate_line(sd: int, mixed: bool = False) -> tuple[Any, Any, Any]:
                         + th3 * coeff[2, d]
                         + th4 * coeff[3, d]
                     )
+                if _outside_band(out_state[0], out_state[1], out_state[2], cos_min, cos_max):
+                    for d in range(sd):
+                        out_state[d] = math.nan
+                    return _LATERAL, arc_length
                 return (_OUTER if crossed_outer else _INNER), arc_length + theta_star * step_now
             else:
                 if base_factor < _MIN_FACTOR:
@@ -1354,6 +1377,8 @@ def _make_batch_kernel(integrate_line: Any, sd: int) -> Any:
         moment: float,
         background: float,
         char_const: float,
+        cos_min: float,
+        cos_max: float,
         atol: np.ndarray,
         rtol: float,
         cfl: float,
@@ -1389,6 +1414,8 @@ def _make_batch_kernel(integrate_line: Any, sd: int) -> Any:
             moment,
             background,
             char_const,
+            cos_min,
+            cos_max,
             atol,
             rtol,
             cfl,
@@ -1506,6 +1533,8 @@ def integrate_batch_cuda(
         float(jit_field.moment),
         float(jit_field.background),
         float(jit_field.char_const),
+        float(jit_field.cos_theta_min),
+        float(jit_field.cos_theta_max),
         d_atol,
         float(rtol),
         float(cfl),
@@ -1742,6 +1771,8 @@ def _make_paint_half_line(
         moment: float,
         background: float,
         char_const: float,
+        cos_min: float,
+        cos_max: float,
         vn_r: int,
         vn_theta: int,
         vn_phi: int,
@@ -1767,9 +1798,12 @@ def _make_paint_half_line(
         it sub-samples the dense output at a pitch of ``paint_step`` times the local volume cell and
         appends each newly-entered voxel (deduped against ``last_flat``) to ``out_voxels[count:]``.
         Returns the updated ``(count, last_flat, overflow)``; ``overflow`` is ``True`` if the run
-        hit ``max_deposits`` (the line's tail is then dropped). The device port of
+        hit ``max_deposits`` (the line's tail is then dropped). At a colatitude edge it stops
+        without painting the step that leaves the band. The device port of
         :func:`qorona.accel.kernels._paint_half_line`.
         """
+        if _outside_band(seed[0], seed[1], seed[2], cos_min, cos_max):
+            return count, last_flat, False
         state = cuda.local.array(3, real)
         for k in range(3):
             state[k] = seed[k]
@@ -1906,6 +1940,8 @@ def _make_paint_half_line(
                 # region where the volume cell shrinks (toward the inner boundary or a pole) still
                 # sub-samples finely enough not to skip a voxel.
                 dense_position(state, coeff, step_now, theta_end, point)
+                if _outside_band(point[0], point[1], point[2], cos_min, cos_max):
+                    return count, last_flat, False
                 extent = vol_cell_extent(
                     vn_r,
                     vn_theta,
@@ -2024,6 +2060,8 @@ def _make_paint_batch_kernel(paint_half_line: Any) -> Any:
         moment: float,
         background: float,
         char_const: float,
+        cos_min: float,
+        cos_max: float,
         vn_r: int,
         vn_theta: int,
         vn_phi: int,
@@ -2083,6 +2121,8 @@ def _make_paint_batch_kernel(paint_half_line: Any) -> Any:
             moment,
             background,
             char_const,
+            cos_min,
+            cos_max,
             vn_r,
             vn_theta,
             vn_phi,
@@ -2117,6 +2157,8 @@ def _make_paint_batch_kernel(paint_half_line: Any) -> Any:
                 moment,
                 background,
                 char_const,
+                cos_min,
+                cos_max,
                 vn_r,
                 vn_theta,
                 vn_phi,
@@ -2207,6 +2249,8 @@ def _launch_paint(
         float(jit_field.moment),
         float(jit_field.background),
         float(jit_field.char_const),
+        float(jit_field.cos_theta_min),
+        float(jit_field.cos_theta_max),
         int(jit_grid.n_r),
         int(jit_grid.n_theta),
         int(jit_grid.n_phi),
@@ -2621,6 +2665,8 @@ def _make_render_kernel(mixed: bool) -> Any:
         vr_inner: float,
         vr_outer: float,
         vexponent: float,
+        vcos_min: float,
+        vcos_max: float,
         sigma: float,
         use_sigma: bool,
         powers: np.ndarray,
@@ -2728,6 +2774,12 @@ def _make_render_kernel(mixed: bool) -> Any:
                 continue
             if occulting and s < -s_body:
                 continue
+            # A sample beyond a colatitude edge of the domain is off the path, as beyond the shell.
+            px = ox + s * lx
+            py = oy + s * ly
+            pz = oz + s * lz
+            if _outside_band(px, py, pz, vcos_min, vcos_max):
+                continue
 
             w0 = one
             w1 = one
@@ -2753,9 +2805,6 @@ def _make_render_kernel(mixed: bool) -> Any:
             pden1 += fw1
             pden2 += fw2
 
-            px = ox + s * lx
-            py = oy + s * ly
-            pz = oz + s * lz
             r_point, theta, phi = spherical(px, py, pz)
             # Mirror QPerpVolume.sample: the point-radius shell mask (NaN outside) and the same
             # index map.
@@ -2950,6 +2999,8 @@ def render_batch_cuda(
             vg.r_inner,
             vg.r_outer,
             vg.exponent,
+            vg.cos_theta_min,
+            vg.cos_theta_max,
             float(sigma),
             use_sigma,
             d_powers,

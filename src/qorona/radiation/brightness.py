@@ -42,7 +42,7 @@ from qorona.radiation.thomson import (
     build_coefficient_table,
     msb_prefactor,
 )
-from qorona.render.image import eclipse_alpha, occulter_impact
+from qorona.render.image import domain_blank, eclipse_alpha, occulter_impact
 
 __all__ = ["BrightnessResult", "render_brightness"]
 
@@ -158,9 +158,11 @@ def _finalize_brightness(
     are darkened image-side (the observable eclipse product: a dark disk, off-limb corona only) by
     the eclipse vignette, the same darkening the Q⊥ render applies, but baked into the frame here so
     the display treatments and the saved image all see the occulted pB. ``"none"`` leaves the
-    frames as integrated. The pixel axes come from the camera and are carried on the result, so a
-    data export is self-describing. A perspective camera also leaves its observer distance and the
-    per-ray ``observer_limit`` on the result for the display treatments.
+    frames as integrated. A pixel the domain cannot fill (:func:`~qorona.render.image.domain_blank`,
+    a domain that does not reach the poles) is 0, as the occulted disk. The pixel axes come from
+    the camera and are carried on the result, so a data export is self-describing. A perspective
+    camera also leaves its observer distance and the per-ray ``observer_limit`` on the result for
+    the display treatments.
     """
     height, width = camera.pixels
     observer_distance: float | None = None
@@ -177,6 +179,13 @@ def _finalize_brightness(
         alpha = eclipse_alpha(occulter, r_occult, occult_softness)
         polarized = polarized * alpha
         total = total * alpha
+    grid = density.grid
+    blank = domain_blank(
+        camera, float(grid.radii[0]), float(grid.radii[-1]), grid.colatitude_extent
+    ).reshape(height, width)
+    if blank.any():
+        polarized = np.where(blank, 0.0, polarized)
+        total = np.where(blank, 0.0, total)
     result = BrightnessResult(
         polarized=polarized,
         total=total,
