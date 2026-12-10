@@ -2694,6 +2694,7 @@ def _make_render_kernel(mixed: bool) -> Any:
         c_pol_table: np.ndarray,
         use_polarity: bool,
         polarity_vol: np.ndarray,
+        open_opacity: float,
         ray_start: int,
         ray_stop: int,
         signal: np.ndarray,
@@ -2748,6 +2749,9 @@ def _make_render_kernel(mixed: bool) -> Any:
         dnr1 = to_real(dn_r - 1)
         density_theta_step = to_real(math.pi / dn_theta)
         density_phi_step = to_real(_TWO_PI / dn_phi)
+
+        fade_open = open_opacity < 1.0
+        read_sign = use_polarity or fade_open
 
         num0 = 0.0
         num1 = 0.0
@@ -2827,6 +2831,29 @@ def _make_render_kernel(mixed: bool) -> Any:
                 n_upper += 1
                 value = log_max
 
+            # The footpoint sign, read nearest-cell at this same sample. The net polarity sums it,
+            # and the open-field fade scales open samples by it.
+            sign = 0.0
+            if read_sign:
+                pic0 = int(c0 + half)
+                pic1 = int(c1 + half)
+                pic2 = int(c2 + half)
+                if pic0 < 0:
+                    pic0 = 0
+                elif pic0 >= polarity_vol.shape[0]:
+                    pic0 = polarity_vol.shape[0] - 1
+                if pic1 < 0:
+                    pic1 = 0
+                elif pic1 >= polarity_vol.shape[1]:
+                    pic1 = polarity_vol.shape[1] - 1
+                if pic2 < 0:
+                    pic2 = 0
+                elif pic2 >= polarity_vol.shape[2]:
+                    pic2 = polarity_vol.shape[2] - 1
+                sign = float64(polarity_vol[pic0, pic1, pic2, 0])
+            if fade_open and sign != 0.0:
+                value *= open_opacity
+
             # The optional Thomson scalar Ne * I(r, chi): folded into the average only (num/den),
             # the geometric path/onpath/valid budgets above stay scalar-free. Off => an exact 1.0
             # no-op. The coefficient lookup and intensity combination stay float64 in both tiers.
@@ -2855,25 +2882,9 @@ def _make_render_kernel(mixed: bool) -> Any:
             den2 += fw2 * thomson
             wbar = (fw0 + fw1 + fw2) / 3.0
             valid_weight += wbar
-            # Net polarity: the per-voxel footpoint sign read nearest-cell at this same sample,
-            # weighted by wbar, the coverage weight budget.
+            # Net polarity: the footpoint sign weighted by wbar, the coverage weight budget.
             if use_polarity:
-                pic0 = int(c0 + half)
-                pic1 = int(c1 + half)
-                pic2 = int(c2 + half)
-                if pic0 < 0:
-                    pic0 = 0
-                elif pic0 >= polarity_vol.shape[0]:
-                    pic0 = polarity_vol.shape[0] - 1
-                if pic1 < 0:
-                    pic1 = 0
-                elif pic1 >= polarity_vol.shape[1]:
-                    pic1 = polarity_vol.shape[1] - 1
-                if pic2 < 0:
-                    pic2 = 0
-                elif pic2 >= polarity_vol.shape[2]:
-                    pic2 = polarity_vol.shape[2] - 1
-                pol_num += wbar * float64(polarity_vol[pic0, pic1, pic2, 0])
+                pol_num += wbar * sign
 
         if den0 > 0.0:
             signal[i, 0] = num0 / den0
@@ -2930,6 +2941,7 @@ def render_batch_cuda(
     c_pol_table: np.ndarray,
     use_polarity: bool,
     polarity_vol: np.ndarray,
+    open_opacity: float,
     precision: str = "mixed",
     chunks: int = 1,
     progress: Any = None,
@@ -3028,6 +3040,7 @@ def render_batch_cuda(
             d_c_pol,
             use_polarity,
             d_polarity_vol,
+            float(open_opacity),
             start,
             stop,
             d_signal,

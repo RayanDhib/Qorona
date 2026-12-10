@@ -607,6 +607,7 @@ def _render_numpy(
     percentiles: tuple[float, float],
     display: Literal["balanced", "raw", "coverage"],
     polarity_mode: Literal["none", "hue"],
+    open_opacity: float,
     chunk_size: int,
     show_progress: bool,
 ) -> RenderResult:
@@ -674,6 +675,14 @@ def _render_numpy(
             valid_total += int(np.count_nonzero(valid))
 
             clamped = np.clip(log_q, log_floor if floor else None, log_max)
+            sign = None
+            if polarity is not None or open_opacity < 1.0:
+                sign = volume.sample_polarity(points.reshape(-1, 3)).reshape(
+                    batch_origins.shape[0], n_steps
+                )
+            if sign is not None and open_opacity < 1.0:
+                # Open field (a non-zero footpoint sign) is faded; closed field keeps its value.
+                clamped = np.where(np.nan_to_num(sign) != 0.0, open_opacity * clamped, clamped)
             weights = preset.channel_weights(s, radius)  # (3, m, n_steps)
             # Thomson enters the average weight only; on-path/coverage budgets below stay geometric.
             average_weights = weights
@@ -698,10 +707,7 @@ def _render_numpy(
 
             # Net polarity: the magnitude-weighted mean nearest-cell footpoint sign over valid
             # samples, under the same channel-mean ``reference_weight`` budget as coverage.
-            if polarity is not None:
-                sign = volume.sample_polarity(points.reshape(-1, 3)).reshape(
-                    batch_origins.shape[0], n_steps
-                )
+            if polarity is not None and sign is not None:
                 pol_num = np.sum(reference_weight * np.where(valid, sign, 0.0), axis=1)
                 with np.errstate(invalid="ignore", divide="ignore"):
                     polarity[start:stop] = np.where(
@@ -748,6 +754,7 @@ def _render_numba(
     percentiles: tuple[float, float],
     display: Literal["balanced", "raw", "coverage"],
     polarity_mode: Literal["none", "hue"],
+    open_opacity: float,
     workers: int | None,
     show_progress: bool,
 ) -> RenderResult:
@@ -794,7 +801,7 @@ def _render_numba(
     compute_polarity = polarity_mode != "none"
     polarity_vol = (
         np.ascontiguousarray(volume.polarity, dtype=np.float32)
-        if compute_polarity and volume.polarity is not None
+        if (compute_polarity or open_opacity < 1.0) and volume.polarity is not None
         else np.zeros((1, 1, 1, 1), dtype=np.float32)
     )
 
@@ -852,6 +859,7 @@ def _render_numba(
                 c_pol_table,
                 compute_polarity,
                 polarity_vol,
+                float(open_opacity),
             )
             signal[start:stop] = chunk_signal
             coverage[start:stop] = chunk_coverage
@@ -903,6 +911,7 @@ def _render_cuda(
     percentiles: tuple[float, float],
     display: Literal["balanced", "raw", "coverage"],
     polarity_mode: Literal["none", "hue"],
+    open_opacity: float,
     precision: str,
     show_progress: bool,
 ) -> RenderResult:
@@ -945,7 +954,7 @@ def _render_cuda(
     compute_polarity = polarity_mode != "none"
     polarity_vol = (
         np.ascontiguousarray(volume.polarity, dtype=np.float32)
-        if compute_polarity and volume.polarity is not None
+        if (compute_polarity or open_opacity < 1.0) and volume.polarity is not None
         else np.zeros((1, 1, 1, 1), dtype=np.float32)
     )
 
@@ -980,6 +989,7 @@ def _render_cuda(
             c_pol_table,
             compute_polarity,
             polarity_vol,
+            float(open_opacity),
             precision=precision,
             chunks=_RENDER_PROGRESS_CHUNKS,
             progress=progress,
@@ -1027,6 +1037,7 @@ def render(
     percentiles: tuple[float, float] = (1.0, 99.5),
     display: Literal["balanced", "raw", "coverage"] = "balanced",
     polarity_mode: Literal["none", "hue"] = "none",
+    open_opacity: float = 1.0,
     chunk_size: int = 500_000,
     workers: int | None = None,
     device: str = "auto",
@@ -1115,6 +1126,13 @@ def render(
         Magnetic-polarity colouring. ``"none"`` (default): the depth-coloured image, unchanged.
         ``"hue"``: colour by the line-of-sight **net polarity** (warm outward / cool inward,
         neutral white), brightness from the structure; needs a volume carrying the polarity channel.
+    open_opacity
+        Opacity of the open field, in ``[0, 1]``. Below ``1`` the clamped log₁₀ Q⊥ of every open
+        sample (a non-zero footpoint sign) is scaled by this factor before integration, so the
+        open field fades and ``0`` keeps the closed field only. The factor scales the value, not
+        the weight, so the fade dims the image in every ``display`` mode. Needs a volume carrying
+        the polarity channel, built with closed loops neutral. ``1`` (the default) is the plain
+        render.
     chunk_size
         Rays · line-of-sight steps processed per batch on the NumPy path, bounding its peak memory.
         Unused by the kernel path, which touches one stencil at a time and chunks only for progress.
@@ -1165,6 +1183,7 @@ def render(
             percentiles=percentiles,
             display=display,
             polarity_mode=polarity_mode,
+            open_opacity=open_opacity,
             chunk_size=chunk_size,
             workers=workers,
             device=device,
@@ -1185,6 +1204,7 @@ def render(
             percentiles=percentiles,
             display=display,
             polarity_mode=polarity_mode,
+            open_opacity=open_opacity,
             chunk_size=chunk_size,
             workers=workers,
             device=device,
@@ -1218,6 +1238,13 @@ def render(
             "polarity colouring needs a volume with the polarity channel, but this one has none; "
             "rebuild it with the paint or per-voxel builder (the reference builder omits polarity)"
         )
+    if not 0.0 <= open_opacity <= 1.0:
+        raise ValueError(f"open_opacity must be in [0, 1], not {open_opacity}")
+    if open_opacity < 1.0 and volume.polarity is None:
+        raise ValueError(
+            "fading the open field needs a volume with the polarity channel, but this one has "
+            "none; rebuild it with the paint or per-voxel builder"
+        )
     from qorona.accel import resolve_device
 
     # The kernels need both the volume grid and (when weighting) the density grid to be JIT-able.
@@ -1238,6 +1265,7 @@ def render(
             percentiles=percentiles,
             display=display,
             polarity_mode=polarity_mode,
+            open_opacity=open_opacity,
             precision=precision,
             show_progress=show_progress,
         )
@@ -1256,6 +1284,7 @@ def render(
             percentiles=percentiles,
             display=display,
             polarity_mode=polarity_mode,
+            open_opacity=open_opacity,
             workers=workers,
             show_progress=show_progress,
         )
@@ -1273,6 +1302,7 @@ def render(
         percentiles=percentiles,
         display=display,
         polarity_mode=polarity_mode,
+        open_opacity=open_opacity,
         chunk_size=chunk_size,
         show_progress=show_progress,
     )

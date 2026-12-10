@@ -621,6 +621,7 @@ def render_volume(
         percentiles=render_cfg.percentiles,
         display=cast(Any, render_cfg.display),
         polarity_mode=cast(Any, render_cfg.polarity_mode),
+        open_opacity=render_cfg.open_opacity,
         workers=render_cfg.workers,
         device=render_cfg.device,
         precision=render_cfg.precision,

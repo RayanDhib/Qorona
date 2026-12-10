@@ -10,7 +10,9 @@ render backends and prints their agreement against the single-threaded NumPy ref
     (d) Thomson K: the density gather and the radial coefficient table;
     (e) perspective, observer inside the domain: per-ray directions and the observer limit;
     (f) a domain that stops at colatitudes 30 and 150 degrees, Thomson K: samples beyond an edge
-        are off the path, and the pixels the domain cannot fill are blank on every backend.
+        are off the path, and the pixels the domain cannot fill are blank on every backend;
+    (g) open-field fade with the polarity hue, on a volume whose field is closed near the equator:
+        the fade scales the open samples and leaves the closed ones.
 
 Report-only: prints max / p99 relative differences over finite pixels for the result arrays
 (signal, coverage, grayscale, image, polarity) and asserts nothing; the float64 column shows the
@@ -64,6 +66,7 @@ _COMMON: dict[str, Any] = {
     "display": "balanced",
     "thomson": None,
     "polarity_mode": "none",
+    "open_opacity": 1.0,
     "show_progress": False,
 }
 
@@ -77,8 +80,12 @@ def _node_spherical(grid: SphericalGrid = _GRID) -> tuple[np.ndarray, np.ndarray
     return r, theta, phi
 
 
-def _synthetic_volume(grid: SphericalGrid = _GRID) -> QPerpVolume:
-    """A smooth streamer-like log10 Q perp field with NaN holes and a polarity channel."""
+def _synthetic_volume(grid: SphericalGrid = _GRID, *, closed_equator: bool = False) -> QPerpVolume:
+    """A smooth streamer-like log10 Q perp field with NaN holes and a polarity channel.
+
+    The polarity is the sign of the latitude. With ``closed_equator`` it is zero (closed field)
+    within about 17 degrees of the equator.
+    """
     r, theta, phi = _node_spherical(grid)
     log_q = (
         0.5
@@ -86,7 +93,10 @@ def _synthetic_volume(grid: SphericalGrid = _GRID) -> QPerpVolume:
         + 1.5 * np.exp(-(((r - 1.8) / 0.2) ** 2))
     )
     log_q[np.sin(7.0 * phi) + np.cos(5.0 * theta) > 1.6] = np.nan
-    return _pack_volume(grid, log_q, np.sign(np.cos(theta)))
+    polarity = np.sign(np.cos(theta))
+    if closed_equator:
+        polarity[np.abs(np.cos(theta)) < 0.3] = 0.0
+    return _pack_volume(grid, log_q, polarity)
 
 
 def _synthetic_thomson(grid: SphericalGrid = _GRID) -> ThomsonWeight:
@@ -177,6 +187,18 @@ def main() -> None:
                 "occult": "eclipse",
                 "step": 0.02,
                 "thomson": _synthetic_thomson(_BANDED_GRID),
+            },
+        ),
+        (
+            "(g) open-field fade",
+            _synthetic_volume(closed_equator=True),
+            _CAMERA,
+            {
+                "preset": LARGE_FOV,
+                "occult": "eclipse",
+                "step": 0.02,
+                "polarity_mode": "hue",
+                "open_opacity": 0.2,
             },
         ),
     ]

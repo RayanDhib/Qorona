@@ -247,8 +247,11 @@ def write_render_fits(result: RenderResult, path: Path, provenance: dict[str, An
     quantity the grayscale PNG stretches, before the stretch), float32, ``NaN`` where a
     pixel has no valid sample. When the render carries a polarity map
     (:attr:`~qorona.render.los.RenderResult.polarity`), a ``POLARITY`` image extension with the
-    same WCS holds it, float32 in ``[-1, +1]``. Raises :class:`ValueError` when the provenance
-    carries no timestamp (the CLI refuses earlier; this guards the library surface).
+    same WCS holds it, float32 in ``[-1, +1]``. A render with the open field faded
+    (``open_opacity`` below 1 in the render provenance) says so in ``BTYPE`` and records the
+    opacity in ``OPENOPAC``, because its primary data is then the faded log₁₀ Q⊥. Raises
+    :class:`ValueError` when the provenance carries no timestamp (the CLI refuses earlier; this
+    guards the library surface).
     """
     from astropy.io import fits
 
@@ -264,6 +267,10 @@ def write_render_fits(result: RenderResult, path: Path, provenance: dict[str, An
     header["BTYPE"] = ("log10(Qperp)", "LOS-averaged log10 squashing factor")
     header["BUNIT"] = ("1", "dimensionless (log10 of a ratio)")
     render_prov = provenance.get("render", {})
+    open_opacity = render_prov.get("open_opacity", 1.0) if isinstance(render_prov, dict) else 1.0
+    if open_opacity < 1.0:
+        header["BTYPE"] = ("faded log10(Qperp)", "open field scaled by OPENOPAC")
+        header["OPENOPAC"] = (float(open_opacity), "opacity of the open field (1 = plain)")
     clamp = render_prov.get("clamp") if isinstance(render_prov, dict) else None
     if clamp:
         header["HV_DMIN"] = (float(clamp[0]), "JHelioviewer display minimum")

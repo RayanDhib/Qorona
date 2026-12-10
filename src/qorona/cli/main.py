@@ -753,6 +753,13 @@ def _render_options(occult_default: str = "eclipse") -> Callable[[Callable], Cal
             help="Colour by magnetic polarity: hue=warm outward/cool inward (default none).",
         ),
         option(
+            "--open-opacity",
+            type=click.FloatRange(0.0, 1.0),
+            default=None,
+            section="Render",
+            help="Opacity of the open field, 0-1: 0 shows the closed field only (default 1).",
+        ),
+        option(
             "--occult",
             type=click.Choice(OCCULT_MODES),
             default=None,
@@ -1599,6 +1606,23 @@ def _frame_consumers(kw: dict[str, Any], output_cfg: OutputConfig) -> list[str]:
     return consumers
 
 
+def _open_opacity_gate(render_cfg: RenderConfig, *, closed: str | None, polarity: bool) -> None:
+    """Stop the run when ``--open-opacity`` is below 1 but the volume cannot separate the open
+    field: it has no polarity channel, or its closed loops carry a sign (``--closed dominant``)."""
+    if render_cfg.open_opacity >= 1.0:
+        return
+    if not polarity:
+        raise click.ClickException(
+            "--open-opacity needs a volume with the polarity channel, but this one has none; "
+            "rebuild it with the paint or per-voxel builder"
+        )
+    if closed == "dominant":
+        raise click.ClickException(
+            "--open-opacity needs a volume built with --closed neutral; with --closed dominant "
+            "the closed loops carry a sign and look like open field"
+        )
+
+
 def _frame_gate(frame: SolutionFrame, consumers: list[str]) -> None:
     """Warn once when frame-sensitive ``consumers`` run on an undeclared frame; a declared frame,
     or a run that requested nothing frame-sensitive, is silent. An Icarus frame without its run
@@ -1765,6 +1789,7 @@ def _render_config(kw: dict[str, Any], workers: int | None) -> RenderConfig:
         "disk_desat",
         "step",
         "polarity_mode",
+        "open_opacity",
         "device",
         "precision",
     )
@@ -2175,6 +2200,11 @@ def _prepare_render(
         volume, density, build_prov = pipeline.load_volume(volume_path)
     except ValueError as error:
         raise click.ClickException(str(error)) from error
+    _open_opacity_gate(
+        render_cfg,
+        closed=build_prov.get("volume", {}).get("closed"),
+        polarity=volume.polarity is not None,
+    )
     resolved_timestamp = timestamp or build_prov.get("input", {}).get("timestamp")
     if "fits" in output_cfg.export_formats and not resolved_timestamp:
         raise click.ClickException(
@@ -2858,6 +2888,9 @@ def run(
     )
     weighting_cfg = _weighting_config(kw)
     render_cfg = _render_config(kw, workers)
+    _open_opacity_gate(
+        render_cfg, closed=volume_cfg.closed, polarity=volume_cfg.builder != "reference"
+    )
 
     print_step(f"Running the full pipeline on [bold]{input_path.name}[/bold]")
     stage_timings: dict[str, float] = {}

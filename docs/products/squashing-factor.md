@@ -18,6 +18,7 @@ qorona render data/coconut_corona.qor -o data/eclipse.png --fov 8 --observer ear
 | `--occult` | The treatment of the solar body. See [Occultation modes](#occultation-modes). | `eclipse` |
 | `--preset` | The depth weighting: `large-fov`, or `small-fov` for the [near-limb view](#near-limb-view). | `large-fov` |
 | `--step` | The line-of-sight sample spacing, in solar radii. | 0.02 |
+| `--open-opacity` | The opacity of the open field, from 0 to 1. See [Closed field only](#closed-field-only). | 1 |
 | `--export fits` | Also write the line-of-sight average of log₁₀ Q⊥ as FITS. See [Export to JHelioviewer](../jhelioviewer.md). | none |
 
 - Camera flags (`--fov`, `--longitude`, `--observer` and more): see
@@ -70,6 +71,31 @@ The `composite` mode on a whole-corona view:
 qorona render data/coconut_corona.qor -o data/composite.png \
     --fov 8 --observer earth --occult composite
 ```
+
+## Closed field only
+
+The render treats the open and the closed field alike, so the thin rays of the open field compete
+with the streamers. To bring out the helmet streamers and the loop systems at the limb, for
+example to compare the render by eye with an eclipse photograph, fade the open field with
+`--open-opacity`. At `0.2` the rays are still visible but faint. At `0` only the closed field is
+left.
+
+| `--open-opacity 0.2` | `--open-opacity 0` |
+|----------------------|--------------------|
+| ![Render with the open field faded to 0.2](../assets/open-opacity-0.2.png) | ![Render of the closed field only](../assets/open-opacity-0.png) |
+
+```bash
+qorona render data/coconut_corona.qor -o data/open-opacity.png \
+    --fov 8 --observer earth --open-opacity 0.2
+```
+
+Qorona tells the two apart by the [polarity](polarity.md) that the volume stores for each field
+line. A closed loop has two feet of opposite sign, so the fade needs a volume built with the
+default `--closed neutral`. In the example solution, the closed loops under the two large streamers
+reach about 5 solar radii, which is why these streamers still run to the edge of the image.
+
+With `--export fits`, the FITS image holds the faded values. Its `BTYPE` says so, and `OPENOPAC`
+records the opacity.
 
 ## References
 

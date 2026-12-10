@@ -663,7 +663,8 @@ class RenderConfig:
     forces the CPU) and ``precision`` the CUDA kernel tier (``mixed`` samples in float32 and
     accumulates in float64; ``float64`` is the all-double reference; ``float32`` is accepted as
     an alias of ``mixed``). ``None`` on ``step`` or ``r_occult`` resolves by solution category
-    (corona: the locked constant; heliosphere: derived from the resolved shell).
+    (corona: the locked constant; heliosphere: derived from the resolved shell). ``open_opacity``
+    fades the open field: ``1`` is the plain render and ``0`` keeps the closed field only.
     """
 
     display: str = "balanced"
@@ -677,6 +678,7 @@ class RenderConfig:
     step: float | None = None
     percentiles: tuple[float, float] = (1.0, 99.5)
     polarity_mode: str = "none"
+    open_opacity: float = 1.0
     workers: int | None = None
     device: str = "auto"
     precision: str = "mixed"
@@ -689,6 +691,10 @@ class RenderConfig:
         _one_of(self.display, DISPLAY_MODES, "display")
         _one_of(self.occult, OCCULT_MODES, "occult")
         _one_of(self.polarity_mode, POLARITY_MODES, "polarity_mode")
+        _require(
+            0.0 <= self.open_opacity <= 1.0,
+            f"open_opacity must be in [0, 1], got {self.open_opacity}",
+        )
         _require(
             self.r_occult is None or self.r_occult > 0.0,
             f"r_occult must be > 0 R_sun, got {self.r_occult}",
@@ -730,6 +736,7 @@ class RenderConfig:
             "step": self.step,
             "percentiles": list(self.percentiles),
             "polarity_mode": self.polarity_mode,
+            "open_opacity": self.open_opacity,
             "workers": self.workers,
             "device": self.device,
             "precision": self.precision,

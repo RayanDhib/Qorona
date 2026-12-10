@@ -1115,6 +1115,7 @@ def render_batch_jit(
     c_pol_table: np.ndarray,
     use_polarity: bool,
     polarity_vol: np.ndarray,
+    open_opacity: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Render a batch of rays: the weight-normalised per-channel LOS average of clamped log₁₀ Q⊥.
 
@@ -1148,6 +1149,11 @@ def render_batch_jit(
     column polarity in ``[-1, +1]`` (``NaN`` where no valid sample, or with ``use_polarity`` off and
     ``polarity_vol`` an unread placeholder).
 
+    The optional **open-field fade** (``open_opacity < 1``): the clamped value of a sample whose
+    footpoint sign is not zero (open field) is multiplied by ``open_opacity`` before it enters the
+    sums, so ``0`` keeps the closed field only. It reads the same nearest-cell sign. At ``1`` the
+    sign is not read for it, and the result is byte-identical to the plain render.
+
     Returns ``(signal (n, 3), coverage (n,), counts (n, 3), den (n, 3), onpath (n, 3),
     polarity (n,))``: the per-channel ``Σ w·t·v / Σ w·t`` (``NaN`` where no valid sample), the
     coverage ``Σw_valid/Σw_onpath`` (0 off-path, geometry only), per-ray ``(lower, upper, valid)``
@@ -1166,6 +1172,8 @@ def render_batch_jit(
     polarity = np.full(n_rays, np.nan)
 
     use_sigma = not math.isnan(sigma)
+    fade_open = open_opacity < 1.0
+    read_sign = use_polarity or fade_open
     r_inner = vg.r_inner
     r_outer = vg.r_outer
     theta_step = math.pi / vg.n_theta
@@ -1265,6 +1273,29 @@ def render_batch_jit(
                 n_upper += 1
                 value = log_max
 
+            # The footpoint sign, read NEAREST-CELL (a sign is never interpolated) at this same
+            # sample. The net polarity sums it, and the open-field fade scales open samples by it.
+            sign = 0.0
+            if read_sign:
+                pic0 = np.int64(c0 + 0.5)
+                pic1 = np.int64(c1 + 0.5)
+                pic2 = np.int64(c2 + 0.5)
+                if pic0 < 0:
+                    pic0 = np.int64(0)
+                elif pic0 >= polarity_vol.shape[0]:
+                    pic0 = np.int64(polarity_vol.shape[0] - 1)
+                if pic1 < 0:
+                    pic1 = np.int64(0)
+                elif pic1 >= polarity_vol.shape[1]:
+                    pic1 = np.int64(polarity_vol.shape[1] - 1)
+                if pic2 < 0:
+                    pic2 = np.int64(0)
+                elif pic2 >= polarity_vol.shape[2]:
+                    pic2 = np.int64(polarity_vol.shape[2] - 1)
+                sign = polarity_vol[pic0, pic1, pic2, 0]
+            if fade_open and sign != 0.0:
+                value *= open_opacity
+
             # The optional Thomson scalar Nₑ·I(r, χ̄): folded into the average only (num/den), the
             # geometric path/onpath/valid budgets above stay scalar-free. Off ⇒ an exact 1.0 no-op.
             thomson = 1.0
@@ -1289,25 +1320,9 @@ def render_batch_jit(
             den2 += w2 * thomson
             wbar = (w0 + w1 + w2) / 3.0
             valid_weight += wbar
-            # Net polarity: read the per-voxel footpoint sign NEAREST-CELL (a sign is never
-            # interpolated) at this same sample and weight it by w̄, the coverage weight budget.
+            # Net polarity: the footpoint sign weighted by w̄, the coverage weight budget.
             if use_polarity:
-                pic0 = np.int64(c0 + 0.5)
-                pic1 = np.int64(c1 + 0.5)
-                pic2 = np.int64(c2 + 0.5)
-                if pic0 < 0:
-                    pic0 = np.int64(0)
-                elif pic0 >= polarity_vol.shape[0]:
-                    pic0 = np.int64(polarity_vol.shape[0] - 1)
-                if pic1 < 0:
-                    pic1 = np.int64(0)
-                elif pic1 >= polarity_vol.shape[1]:
-                    pic1 = np.int64(polarity_vol.shape[1] - 1)
-                if pic2 < 0:
-                    pic2 = np.int64(0)
-                elif pic2 >= polarity_vol.shape[2]:
-                    pic2 = np.int64(polarity_vol.shape[2] - 1)
-                pol_num += wbar * polarity_vol[pic0, pic1, pic2, 0]
+                pol_num += wbar * sign
 
         if den0 > 0.0:
             signal[i, 0] = num0 / den0
