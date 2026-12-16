@@ -7,6 +7,11 @@ the tracer falls back to the validated NumPy integrator, so importing this packa
 The dispatcher in :mod:`qorona.trace.integrator` asks :data:`HAVE_NUMBA` once and only imports
 the kernel module (which does ``import numba``) when it is available.
 
+Two GPU tiers sit above the CPU kernels. The CUDA tier (:mod:`qorona.accel.cuda_kernels`) runs the
+tracer, the volume builders and the render on an NVIDIA GPU. The Apple GPU tier
+(:mod:`qorona.accel.metal_kernels`) runs the paint builder of the volume on a Mac with Apple
+silicon, in float32. :func:`resolve_device` selects the tier of a stage.
+
 A JIT-capable :class:`~qorona.field.base.Field` opts in by implementing ``_jit_field()`` returning a
 :class:`JitField`, the raw payload the transport kernel needs, since the ``Field`` ABC, the
 grid/spacing dataclasses, and the RHS closures do not survive nopython. The painting kernel
@@ -174,42 +179,77 @@ def gpu_memory_budget() -> GpuMemoryBudget:
     )
 
 
-def resolve_device(requested: str) -> str:
-    """Resolve a requested device mode to the concrete hardware tier ``"gpu"`` or ``"cpu"``.
+def resolve_device(requested: str, *, metal: bool = False) -> str:
+    """Resolve a requested device mode to the hardware tier that runs a stage.
 
-    The hardware half of the three-tier dispatch (CUDA → numba-CPU → NumPy): ``"auto"`` selects the
-    GPU when one is present (:data:`HAVE_CUDA`) and the CPU otherwise; ``"gpu"`` demands a GPU and
-    raises if none is usable (the loud ``--device gpu`` failure); ``"cpu"`` always selects the CPU.
-    The *JIT-ability* half (a field without ``_jit_field`` / ``store_path`` / a non-JIT-able grid)
-    is checked separately at the dispatcher, which falls back to NumPy there.
+    The hardware half of the dispatch (CUDA or Metal → numba-CPU → NumPy): ``"auto"`` selects the
+    CUDA GPU when one is present (:data:`HAVE_CUDA`) and the CPU otherwise; ``"gpu"`` demands a GPU
+    and raises if the stage cannot run on one (the loud ``--device gpu`` failure); ``"cpu"`` always
+    selects the CPU. The *JIT-ability* half (a field without ``_jit_field`` / ``store_path`` / a
+    non-JIT-able grid) is checked separately at the dispatcher, which falls back to NumPy there.
+
+    The Apple GPU runs only a stage that has a Metal kernel, and only on request: ``"gpu"`` selects
+    it when no CUDA GPU is present and ``metal`` is true. ``"auto"`` never selects it.
 
     Parameters
     ----------
     requested
         One of ``"auto"``, ``"gpu"``, ``"cpu"``.
+    metal
+        Whether the calling stage has a Metal kernel (the paint builder of the volume).
 
     Returns
     -------
     str
-        ``"gpu"`` or ``"cpu"``.
+        ``"gpu"`` (the CUDA tier), ``"metal"`` (the Apple GPU tier, only if ``metal`` is true) or
+        ``"cpu"``.
 
     Raises
     ------
     ValueError
-        If ``requested`` is not a known mode, or ``"gpu"`` is requested with no usable GPU.
+        If ``requested`` is not a known mode, or ``"gpu"`` is requested and the stage cannot run
+        on a GPU of this machine.
     """
     if requested not in ("auto", "gpu", "cpu"):
         raise ValueError(f"device must be one of ('auto', 'gpu', 'cpu'), got {requested!r}")
     if requested == "cpu":
         return "cpu"
-    if requested == "gpu":
-        if not HAVE_CUDA:
-            raise ValueError(
-                "device='gpu' requested but no usable CUDA GPU is present (numba.cuda reports "
-                "is_available() == False); use device='auto' to fall back to the CPU"
-            )
+    if HAVE_CUDA:
         return "gpu"
-    return "gpu" if HAVE_CUDA else "cpu"
+    if requested == "auto":
+        return "cpu"
+    from qorona.accel.metal import have_metal
+
+    if not have_metal():
+        raise ValueError(
+            "device='gpu' requested but no usable CUDA GPU is present (numba.cuda reports "
+            "is_available() == False); use device='auto' to fall back to the CPU"
+        )
+    if not metal:
+        raise ValueError(
+            "device='gpu' requested, but the Apple GPU runs only the paint builder of the Q⊥ "
+            "volume and this stage has no Apple GPU kernel; use device='auto' or device='cpu'"
+        )
+    return "metal"
+
+
+def metal_precision(requested: str) -> str:
+    """Return the precision of the Apple GPU tier for a requested precision mode.
+
+    The tier has one precision, float32, because Metal has no double precision. ``"mixed"`` and
+    ``"float32"`` both give it.
+
+    Raises
+    ------
+    ValueError
+        If ``requested`` is ``"float64"``.
+    """
+    if requested == "float64":
+        raise ValueError(
+            "precision='float64' is not available on the Apple GPU, which computes in float32; "
+            "use device='cpu' for a float64 build"
+        )
+    return "float32"
 
 
 def gpu_name() -> str | None:
@@ -229,5 +269,6 @@ __all__ = [
     "apply_workers",
     "gpu_memory_budget",
     "gpu_name",
+    "metal_precision",
     "resolve_device",
 ]

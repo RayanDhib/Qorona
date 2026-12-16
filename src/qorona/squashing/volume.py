@@ -55,6 +55,7 @@ from qorona.accel import (
     JitGrid,
     apply_workers,
     gpu_memory_budget,
+    metal_precision,
     resolve_device,
 )
 from qorona.console import print_success, print_warning, progress_bar, status
@@ -1349,6 +1350,143 @@ def _paint_lines_cuda(
     return painted_lines
 
 
+def _build_volume_paint_metal(
+    field: Field,
+    grid: SphericalGrid,
+    *,
+    supersample: int,
+    paint_step: float,
+    closed: str,
+    rtol: float,
+    cfl: float,
+    max_steps: int,
+    max_reversals: int,
+    turn_guard: TurnGuard,
+    precision: str,
+    show_progress: bool,
+    timings: dict[str, float] | None,
+) -> QPerpVolume:
+    """Build the painted Q⊥ volume on the Apple GPU: the Metal tier of :func:`build_volume_paint`.
+
+    The four steps of :func:`build_volume_paint` run as three float32 kernel passes of
+    :class:`~qorona.accel.metal_kernels.VolumeBuild`: the boundary maps; one trace of each seed that
+    gives its feet, its value from the maps and its painted voxels; and the voxel means. The trace
+    of the second pass does the work of both the feet trace and the paint trace of the CPU path, so
+    ``timings`` receives ``"boundary"`` and ``"paint"`` and no ``"trace"``.
+
+    Raises
+    ------
+    ValueError
+        If ``precision`` is ``"float64"``, or the field or the volume grid has no kernel payload.
+    MemoryError
+        If the buffers of the build exceed the memory that the device recommends.
+    """
+    metal_precision(precision)
+    jit_field = getattr(field, "_jit_field", lambda: None)()
+    jit_grid = grid._jit_grid()
+    if jit_field is None or jit_grid is None:
+        raise ValueError(
+            "device='gpu' cannot be used because the field or the volume grid is not GPU-JIT-able; "
+            "use device='auto'"
+        )
+    from qorona.accel.metal_kernels import VolumeBuild
+
+    inner_radius = float(grid.radii[0])
+    outer_radius = float(grid.radii[-1])
+    n_theta_b, n_phi_b = (supersample * n for n in _reference_angular_resolution(field, grid))
+
+    def boundary_seeds(inner_limit: float, outer_limit: float) -> np.ndarray:
+        return np.concatenate(
+            [
+                _sphere_seed_grid(radius, n_theta_b, n_phi_b, inner_limit, outer_limit)
+                for radius in (inner_radius, outer_radius)
+            ]
+        )
+
+    # The map seeds are held inside the shell of the field, the paint seeds inside the shell of the
+    # volume grid. The two shells are the same in the pipeline, and then one seed set serves both.
+    field_shell = (field.domain.inner_radius, field.domain.outer_radius)
+    map_seeds = boundary_seeds(*field_shell)
+    paint_seeds = None
+    if field_shell != (inner_radius, outer_radius):
+        paint_seeds = boundary_seeds(inner_radius, outer_radius)
+    n_lines = len(map_seeds)
+    max_deposits = 4 * (grid.n_r + grid.n_theta + grid.n_phi)
+
+    with status("Compiling Metal kernels (one-time)...", enabled=show_progress):
+        build = VolumeBuild(
+            jit_field,
+            rtol=rtol,
+            cfl=cfl,
+            max_steps=max_steps,
+            max_reversals=max_reversals,
+            turn_cos=turn_guard.cos_threshold,
+            turn_radius=turn_guard.radius,
+            weak_threshold=(
+                turn_guard.weak_fraction * field.reference_strength() if turn_guard.enabled else 0.0
+            ),
+            turn_min=turn_guard.min_turns,
+        )
+    with build:
+        stage_start = time.perf_counter()
+        with progress_bar(
+            f"Precomputing boundary Q⊥ (inner and outer, {n_theta_b}x{n_phi_b})",
+            n_lines,
+            enabled=show_progress,
+        ) as progress:
+            build.squash(map_seeds, progress)
+        if timings is not None:
+            timings["boundary"] = time.perf_counter() - stage_start
+
+        stage_start = time.perf_counter()
+        with progress_bar("Painting Q⊥ volume (Metal)", n_lines, enabled=show_progress) as progress:
+            line_info = build.paint(
+                paint_seeds,
+                jit_grid,
+                map_shape=(n_theta_b, n_phi_b),
+                paint_step=paint_step,
+                max_deposits=max_deposits,
+                closed_dominant=closed == "dominant",
+                progress=progress,
+            )
+        log_q, polarity, covered = build.voxel_means()
+        if timings is not None:
+            timings["paint"] = time.perf_counter() - stage_start
+
+    ends = line_info[:, :2]
+    painted = line_info[:, 3] == 1
+    if show_progress:
+        # The line classes of FieldLines, from the two end codes of each line.
+        complete = ((ends == Endpoint.INNER) | (ends == Endpoint.OUTER)).all(axis=1)
+        closed_lines = (ends == Endpoint.INNER).all(axis=1)
+        null = (ends == Endpoint.NULL).any(axis=1)
+        stalled = (ends == Endpoint.STALLED).any(axis=1)
+        deflected = (ends == Endpoint.DEFLECTED).any(axis=1)
+        lateral = (ends == Endpoint.LATERAL).any(axis=1)
+        max_steps_lines = ~complete & ~null & ~stalled & ~deflected & ~lateral
+        lateral_text = f" · {int(lateral.sum())} lateral" if lateral.any() else ""
+        print_success(
+            f"Traced {n_lines} field lines: {int(closed_lines.sum())} closed · "
+            f"{int((complete & ~closed_lines).sum())} open · {int(null.sum())} null · "
+            f"{int(stalled.sum())} stalled · {int(deflected.sum())} deflected · "
+            f"{int(max_steps_lines.sum())} max-steps{lateral_text}"
+        )
+        overflow_lines = int(((line_info[:, 2] == 1) & painted).sum())
+        if overflow_lines:
+            print_warning(
+                f"{overflow_lines} lines exceeded the per-line voxel cap ({max_deposits}); their "
+                f"tails were dropped; raise paint_step if this is pervasive."
+            )
+    volume = _pack_volume(grid, log_q, polarity)
+    if show_progress:
+        print_success(
+            f"Painted Q⊥ volume on {grid.n_r}x{grid.n_theta}x{grid.n_phi} grid from "
+            f"{int(painted.sum())}/{n_lines} lines (boundaries {n_theta_b}x{n_phi_b}); "
+            f"{covered:.1%} of voxels covered"
+        )
+    return volume
+
+
 def build_volume_paint(
     field: Field,
     grid: SphericalGrid,
@@ -1420,23 +1558,26 @@ def build_volume_paint(
         Forwarded to the boundary squashing seeds and the line traces (the stall guard and the
         sharp-turn guard apply to both).
     chunk_size
-        Seeds (and boundary seeds) processed per batch.
+        Seeds (and boundary seeds) processed per batch. The Apple GPU tier sets its own batch.
     workers
         numba thread count for the kernel (``None`` = all cores; ``1`` = serial). Ignored without
-        numba; the NumPy painter is single-core.
+        numba; the NumPy painter is single-core. Ignored on the Apple GPU.
     device
-        Compute backend: ``"auto"`` (GPU if available, else CPU), ``"gpu"``, or ``"cpu"``. Forwarded
-        to the boundary squashing seeds, the line traces, and the paint kernel, which route to the
-        CUDA tier on the GPU.
+        Compute backend: ``"auto"`` (CUDA GPU if available, else CPU), ``"gpu"``, or ``"cpu"``.
+        Forwarded to the boundary squashing seeds, the line traces, and the paint kernel, which
+        route to the CUDA tier on an NVIDIA GPU. On a Mac with Apple silicon ``"gpu"`` selects the
+        Apple GPU tier (:func:`_build_volume_paint_metal`); ``"auto"`` stays on the CPU there.
     precision
-        CUDA kernel precision (GPU tier only; the CPU tiers always run float64): ``"mixed"``
-        (default), ``"float64"``, or ``"float32"``. See :class:`~qorona.config.VolumeConfig`.
+        GPU kernel precision (the CPU tiers always run float64): ``"mixed"`` (default),
+        ``"float64"``, or ``"float32"``. See :class:`~qorona.config.VolumeConfig`. The Apple GPU
+        tier runs in float32 for ``"mixed"`` and ``"float32"`` and rejects ``"float64"``.
     show_progress
         Whether to display progress.
     timings
         Optional dict receiving the per-stage durations in seconds (``"boundary"`` boundary maps,
         ``"trace"`` per-line Q⊥ values, ``"paint"`` trace+scatter), for the end-of-run summary.
-        The NumPy fallback path records only ``"boundary"``.
+        The NumPy fallback path records only ``"boundary"``. The Apple GPU tier records
+        ``"boundary"`` and ``"paint"``, because its paint pass also traces the feet.
 
     Returns
     -------
@@ -1445,6 +1586,22 @@ def build_volume_paint(
     """
     if closed not in ("neutral", "dominant"):
         raise ValueError(f"closed must be 'neutral' or 'dominant', not {closed!r}")
+    if resolve_device(device, metal=True) == "metal":
+        return _build_volume_paint_metal(
+            field,
+            grid,
+            supersample=supersample,
+            paint_step=paint_step,
+            closed=closed,
+            rtol=rtol,
+            cfl=cfl,
+            max_steps=max_steps,
+            max_reversals=max_reversals,
+            turn_guard=turn_guard,
+            precision=precision,
+            show_progress=show_progress,
+            timings=timings,
+        )
     inner_radius = float(grid.radii[0])
     outer_radius = float(grid.radii[-1])
     apply_workers(workers)

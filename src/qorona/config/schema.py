@@ -356,12 +356,14 @@ class VolumeConfig:
     that use them (``reference`` uses neither; ``per-voxel`` ignores ``paint_step``). ``closed`` is
     the closed-loop polarity convention baked into the volume's polarity channel (the ``paint`` and
     ``per-voxel`` builders carry it; ``reference`` omits polarity). ``device`` selects the compute
-    backend (``auto`` uses the GPU when present, else the multi-core CPU kernel; ``gpu`` forces it
-    and errors if absent; ``cpu`` forces the CPU). ``precision`` selects the CUDA kernel precision
-    (GPU only; the CPU tiers are always float64): ``mixed`` (default) runs the tricubic field
-    interpolation in float32 and everything else (stepper, error control, accumulators) in float64;
-    ``float64`` is the all-double reference; ``float32`` is the experimental fully-float32 paint
-    variant.
+    backend (``auto`` uses the CUDA GPU when present, else the multi-core CPU kernel; ``gpu``
+    forces a GPU and errors if absent; ``cpu`` forces the CPU). On a Mac with Apple silicon ``gpu``
+    selects the Apple GPU, which runs the ``paint`` builder only, and ``auto`` stays on the CPU.
+    ``precision`` selects the CUDA kernel precision (GPU only; the CPU tiers are always float64):
+    ``mixed`` (default) runs the tricubic field interpolation in float32 and everything else
+    (stepper, error control, accumulators) in float64; ``float64`` is the all-double reference;
+    ``float32`` is the experimental fully-float32 paint variant. The Apple GPU computes in float32
+    for ``mixed`` and ``float32`` and does not accept ``float64``.
     """
 
     builder: str = "paint"
@@ -1216,9 +1218,9 @@ class RunConfig:
     """The whole-pipeline configuration: the one-shot ``run`` path composes every sub-config.
 
     ``workers`` is the single top-level thread-count knob :func:`qorona.pipeline.run` fans out to
-    both the volume build and the render; ``device`` fans out the same way (the render accepts it
-    for a uniform surface and runs on the CPU regardless); ``version`` records the Qorona version
-    that produced the run.
+    both the volume build and the render; ``device`` fans out the same way, except that ``gpu`` on
+    a Mac with Apple silicon builds the volume on the Apple GPU and renders on the CPU; ``version``
+    records the Qorona version that produced the run.
     """
 
     input: InputConfig

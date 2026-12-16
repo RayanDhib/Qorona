@@ -124,20 +124,48 @@ _PRESETS: dict[str, WeightingPreset] = {"large-fov": LARGE_FOV, "small-fov": SMA
 _ARTIFACT_FORMAT = "qorona-volume-v1"
 
 
-def _resolved_backend(device: str) -> str:
+def _resolved_backend(device: str, *, metal: bool = False) -> str:
     """Resolve a requested device to the concrete backend string stamped in provenance.
 
-    ``"gpu:NVIDIA GeForce RTX 4080"`` when the stage ran on the GPU, else ``"cpu"``. Resolved at
-    stamp time (the ``.qor`` is cached and reused across cameras, so the *resolved* backend, not
-    the requested ``auto``, is the reproducible fact). The hardware tier only (gpu/cpu); shared by
-    the volume-build and render stamps.
+    ``"gpu:NVIDIA GeForce RTX 4080"`` or ``"gpu:Apple M4 Max"`` when the stage ran on a GPU, else
+    ``"cpu"``. Resolved at stamp time (the ``.qor`` is cached and reused across cameras, so the
+    *resolved* backend, not the requested ``auto``, is the reproducible fact). The hardware tier
+    only (gpu/cpu); shared by the volume-build and render stamps. ``metal`` says whether the stage
+    has an Apple GPU kernel (see :func:`~qorona.accel.resolve_device`).
     """
     from qorona.accel import gpu_name, resolve_device
 
-    if resolve_device(device) == "gpu":
+    tier = resolve_device(device, metal=metal)
+    if tier == "cpu":
+        return "cpu"
+    if tier == "metal":
+        from qorona.accel.metal import device_name
+
+        name = device_name()
+    else:
         name = gpu_name()
-        return f"gpu:{name}" if name else "gpu"
-    return "cpu"
+    return f"gpu:{name}" if name else "gpu"
+
+
+def volume_backend(volume_cfg: VolumeConfig) -> str:
+    """Return the hardware tier that builds the volume: ``"cpu"``, ``"gpu"`` or ``"metal"``.
+
+    ``"gpu"`` is the CUDA tier and ``"metal"`` the Apple GPU tier, which runs the ``paint`` builder
+    in float32. Call this before the read, so that a request that the machine cannot run stops at
+    once and not after the read and the resample.
+
+    Raises
+    ------
+    ValueError
+        If ``device`` is ``"gpu"`` and no GPU of this machine can run the builder, or if the Apple
+        GPU is selected with ``precision`` ``"float64"``.
+    """
+    from qorona.accel import metal_precision, resolve_device
+
+    tier = resolve_device(volume_cfg.device, metal=volume_cfg.builder == "paint")
+    if tier == "metal":
+        metal_precision(volume_cfg.precision)
+    return tier
 
 
 # --- Grid / strategy construction --------------------------------------------------------------
@@ -1136,14 +1164,17 @@ def run(cfg: RunConfig, *, show_progress: bool = True) -> RenderResult:
     intermediate volume; this function is the minimal end-to-end call for programmatic use. The
     top-level
     ``cfg.workers``, when set, fans out to both the volume build and the render (overriding the
-    sub-configs' own ``workers``).
+    sub-configs' own ``workers``). ``cfg.device``, when it is not ``"auto"``, fans out the same
+    way. On a Mac with Apple silicon ``"gpu"`` builds the volume on the Apple GPU and renders on
+    the CPU.
     """
     volume_cfg = cfg.volume if cfg.workers is None else replace(cfg.volume, workers=cfg.workers)
-    if cfg.device != "auto":
-        volume_cfg = replace(volume_cfg, device=cfg.device)
     render_cfg = cfg.render if cfg.workers is None else replace(cfg.render, workers=cfg.workers)
     if cfg.device != "auto":
-        render_cfg = replace(render_cfg, device=cfg.device)
+        volume_cfg = replace(volume_cfg, device=cfg.device)
+        # The Apple GPU has a kernel for the volume build only, so the render then runs on the CPU.
+        on_apple_gpu = volume_backend(volume_cfg) == "metal"
+        render_cfg = replace(render_cfg, device="cpu" if on_apple_gpu else cfg.device)
     field = build_field(cfg.input, cfg.grid, show_progress=show_progress)
     volume = build_volume(field, volume_cfg, cfg.grid, show_progress=show_progress)
     return render_volume(
@@ -1239,19 +1270,25 @@ def build_provenance(
     resolved volume parameters + grid + covered fraction. Format-independent: flat strings and
     numbers that map one-to-one onto image-header keywords.
     """
+    volume_block = {
+        **volume_cfg.to_provenance(),
+        "backend": _resolved_backend(volume_cfg.device, metal=volume_cfg.builder == "paint"),
+        "grid": f"{volume.grid.n_r}x{volume.grid.n_theta}x{volume.grid.n_phi}",
+        "covered_fraction": covered_fraction(volume),
+        "sub_floor_voxels": sub_floor_voxels(volume),
+        "has_density": field.density is not None,
+    }
+    if volume_backend(volume_cfg) == "metal":
+        # The Apple GPU has one precision, whichever mode was requested.
+        from qorona.accel import metal_precision
+
+        volume_block["precision"] = metal_precision(volume_cfg.precision)
     return {
         "format": _ARTIFACT_FORMAT,
         "version": __version__,
         "input": _input_provenance(input_cfg),
         "field": {**_field_provenance(grid_cfg, field), "normalization": field.normalization},
-        "volume": {
-            **volume_cfg.to_provenance(),
-            "backend": _resolved_backend(volume_cfg.device),
-            "grid": f"{volume.grid.n_r}x{volume.grid.n_theta}x{volume.grid.n_phi}",
-            "covered_fraction": covered_fraction(volume),
-            "sub_floor_voxels": sub_floor_voxels(volume),
-            "has_density": field.density is not None,
-        },
+        "volume": volume_block,
     }
 
 

@@ -534,7 +534,8 @@ _volume_options = _compose(
         advanced=True,
         help="CUDA kernel precision: mixed (f32 field interpolation, f64 elsewhere; default), "
         "float64 (all-double reference), float32 (experimental fully-float32 painter). GPU only; "
-        "on `run` it applies to both the build and the render.",
+        "on `run` it applies to both the build and the render. The Apple GPU computes in float32 "
+        "and does not accept float64.",
     ),
     *_turn_guard_options("Volume"),
 )
@@ -1280,8 +1281,9 @@ _device_option = option(
     type=click.Choice(DEVICE_MODES),
     default=None,
     section="Execution",
-    help="Compute backend: auto (GPU when present, else CPU), gpu (force; errors if absent), "
-    "cpu. Default auto.",
+    help="Compute backend: auto (an NVIDIA GPU when present, else the CPU), gpu (force; errors "
+    "if absent), cpu. On a Mac with Apple silicon, gpu applies to the volume build only, which "
+    "then runs on the Apple GPU. Default auto.",
 )
 _render_precision_option = option(
     "--precision",
@@ -1531,6 +1533,31 @@ def _volume_config(kw: dict[str, Any], workers: int | None) -> VolumeConfig:
     if workers is not None:
         fields["workers"] = workers
     return VolumeConfig(**fields)
+
+
+def _volume_tier(volume_cfg: VolumeConfig) -> str:
+    """Return the hardware tier of the volume build (see :func:`qorona.pipeline.volume_backend`).
+
+    A request that this machine cannot run is a usage error. The commands call this before the
+    read, so the error comes at once.
+    """
+    try:
+        return pipeline.volume_backend(volume_cfg)
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
+
+
+def _require_render_device(render_cfg: RenderConfig) -> None:
+    """Stop with a usage error if this machine cannot render on the requested device.
+
+    The commands call this before the volume load, so the error comes at once.
+    """
+    from qorona.accel import resolve_device
+
+    try:
+        resolve_device(render_cfg.device)
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
 
 
 def _observer_label(kw: dict[str, Any]) -> str:
@@ -2193,6 +2220,7 @@ def _prepare_render(
     """
     weighting_cfg = _weighting_config(kw)
     render_cfg = _render_config(kw, workers)
+    _require_render_device(render_cfg)
     output_cfg = _output_config(kw, output_path)
 
     print_step(f"Loading volume [bold]{volume_path.name}[/bold]")
@@ -2664,6 +2692,7 @@ def build(
     input_cfg = _input_config(kw)
     grid_cfg = _grid_config(kw)
     volume_cfg = _volume_config(kw, workers)
+    _volume_tier(volume_cfg)
 
     print_step(f"Building Q⊥ volume from [bold]{input_path.name}[/bold]")
     stage_timings: dict[str, float] = {}
@@ -2888,6 +2917,9 @@ def run(
     )
     weighting_cfg = _weighting_config(kw)
     render_cfg = _render_config(kw, workers)
+    if _volume_tier(volume_cfg) == "metal":
+        # The Apple GPU has a kernel for the volume build only, so the render runs on the CPU.
+        render_cfg = replace(render_cfg, device="cpu")
     _open_opacity_gate(
         render_cfg, closed=volume_cfg.closed, polarity=volume_cfg.builder != "reference"
     )
@@ -3549,16 +3581,18 @@ def _volume_line(prov: dict[str, Any], timings: dict[str, float]) -> str:
         parts.append(backend)
     if "build" in timings:
         stages = " · ".join(
-            f"{name} {timings[name]:.0f}"
+            f"{name} {_build_seconds(timings[name])}"
             for name in ("boundary", "trace", "paint")
             if name in timings
         )
-        parts.append(
-            f"build {timings['build']:.0f} s ({stages})"
-            if stages
-            else f"build {timings['build']:.0f} s"
-        )
+        build = f"build {_build_seconds(timings['build'])} s"
+        parts.append(f"{build} ({stages})" if stages else build)
     return " · ".join(parts)
+
+
+def _build_seconds(seconds: float) -> str:
+    """A build time for the summary: one decimal below ten seconds, whole seconds from there."""
+    return f"{seconds:.1f}" if seconds < 10.0 else f"{seconds:.0f}"
 
 
 def _camera_line(prov: dict[str, Any]) -> str:

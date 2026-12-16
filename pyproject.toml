@@ -48,6 +48,7 @@ docs = ["mkdocs-material>=9,<10"]
 where = ["src"]
 
 [tool.setuptools.package-data]
+"qorona.accel" = ["*.metal"]
 "qorona.radiation" = ["tables/*.npz"]
 
 [tool.pytest.ini_options]
