@@ -25,8 +25,8 @@ For the development version, see [Installation](installation.md).
     `--cpus-per-task`. Do not use `mpirun`.
 
 On a GPU node, load the CUDA module of the site (for example `module load CUDA/12.4.0`), so that
-numba finds the toolkit. `--device gpu` stops with an error if the GPU is not usable. See
-[GPU acceleration](../gpu.md).
+numba finds the toolkit. `--device gpu` stops with an error if the GPU is not usable. The default
+`--device auto` then prints a warning and runs on the CPU. See [GPU acceleration](../gpu.md).
 
 ## SLURM templates
 

@@ -68,6 +68,7 @@ python_version = "3.11"
 packages = ["qorona"]
 mypy_path = "src"
 disallow_untyped_defs = true
+strict_equality = true
 warn_unused_ignores = true
 warn_redundant_casts = true
 no_implicit_optional = true

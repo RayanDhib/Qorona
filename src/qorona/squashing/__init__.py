@@ -135,7 +135,7 @@ def compute_squashing(
     store_path
         Whether to also keep each line's full ordered geometric path (memory-heavy).
     device
-        Compute backend: ``"auto"`` selects the GPU when present, else the numba/NumPy CPU tiers;
+        Compute backend: ``"auto"`` selects the GPU when usable, else the numba/NumPy CPU tiers;
         ``"gpu"`` forces the CUDA kernel and raises if no usable GPU is available; ``"cpu"`` forces
         the CPU tiers regardless of GPU presence.
     precision

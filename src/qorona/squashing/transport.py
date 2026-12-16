@@ -105,8 +105,8 @@ def _trace_and_transport(
     max_reversals: int,
     turn_guard: TurnGuard,
     store_path: bool,
-    device: str = "auto",
-    precision: str = "mixed",
+    device: str,
+    precision: str,
     progress: Callable[[int], None] | None,
 ) -> tuple[FieldLines, np.ndarray]:
     """Trace each seed both ways while co-transporting its deviation vectors to the feet.
@@ -142,7 +142,7 @@ def _trace_and_transport(
     store_path
         Whether to record each line's full ordered geometric path.
     device
-        Compute backend: ``"auto"`` selects the GPU when present, else the numba/NumPy CPU tiers;
+        Compute backend: ``"auto"`` selects the GPU when usable, else the numba/NumPy CPU tiers;
         ``"gpu"`` forces the CUDA kernel and raises if no usable GPU is available; ``"cpu"`` forces
         the CPU tiers regardless of GPU presence.
     precision

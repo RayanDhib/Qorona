@@ -1,4 +1,4 @@
-"""Optional numba acceleration surface: the probe and the Field-to-kernel descriptor.
+"""Optional acceleration surface: the numba probe, the device selection and the kernel payloads.
 
 The hot path (the per-line DOPRI5 transport that builds the Q⊥ volume) is accelerated by a
 scalar-per-lane nopython kernel in :mod:`qorona.accel.kernels`, run one field line per thread under
@@ -10,7 +10,16 @@ the kernel module (which does ``import numba``) when it is available.
 Two GPU tiers sit above the CPU kernels. The CUDA tier (:mod:`qorona.accel.cuda_kernels`) runs the
 tracer, the volume builders and the render on an NVIDIA GPU. The Apple GPU tier
 (:mod:`qorona.accel.metal_kernels`) runs the paint builder of the volume on a Mac with Apple
-silicon, in float32. :func:`resolve_device` selects the tier of a stage.
+silicon, in float32. :func:`resolve_device` selects the tier of a stage, and only it checks whether
+a GPU can run its kernels.
+
+Each fact about a tier has one home in this module: its place in the selection
+(:func:`resolve_device`), the stages that it has kernels for (:func:`has_kernel`), its precision
+(:func:`tier_precision`) and the name of its device (:func:`gpu_name`). A further tier is a further
+member of :data:`Tier`, its check, and its branch in each of these functions. Outside this module
+it needs its kernels, and one branch in the dispatcher of each stage that it serves. The
+dispatchers are the tracer (:mod:`qorona.trace.integrator`), the volume builders
+(:mod:`qorona.squashing.volume`) and the render (:mod:`qorona.render.los`).
 
 A JIT-capable :class:`~qorona.field.base.Field` opts in by implementing ``_jit_field()`` returning a
 :class:`JitField`, the raw payload the transport kernel needs, since the ``Field`` ABC, the
@@ -21,7 +30,9 @@ additionally bins points into a *volume* grid described by :class:`JitGrid`, ret
 
 from __future__ import annotations
 
-from typing import NamedTuple
+import functools
+import warnings
+from typing import Literal, NamedTuple, assert_never
 
 import numpy as np
 
@@ -32,14 +43,16 @@ try:
 except ImportError:  # pragma: no cover - exercised only in no-numba installs
     HAVE_NUMBA = False
 
-try:
-    from numba import cuda as _cuda
+#: A stage that :func:`resolve_device` selects a tier for. ``"trace"`` is the tracer, the squashing
+#: factor, the boundary maps and the ``per-voxel`` and ``reference`` builders of the volume.
+#: ``"paint"`` is the ``paint`` builder of the volume. ``"render"`` is the render of Q⊥.
+Stage = Literal["trace", "paint", "render"]
 
-    HAVE_CUDA = bool(_cuda.is_available())
-except Exception:  # pragma: no cover - no GPU, no driver, or numba absent
-    # Any failure (numba absent, no driver, no device, a CUDA init error) means no GPU tier;
-    # the dispatcher silently falls back to the numba-CPU / NumPy tiers.
-    HAVE_CUDA = False
+#: A hardware tier: ``"cuda"`` (an NVIDIA GPU), ``"metal"`` (the Apple GPU) or ``"cpu"``.
+Tier = Literal["cuda", "metal", "cpu"]
+
+#: The stages that have a kernel on the Apple GPU. The CUDA tier has a kernel for each stage.
+_METAL_STAGES: frozenset[Stage] = frozenset({"paint"})
 
 
 def apply_workers(workers: int | None) -> None:
@@ -172,103 +185,282 @@ def gpu_memory_budget() -> GpuMemoryBudget:
     Call after staging the long-lived uploads (the padded field), so the probe reflects what the
     accumulators and chunk buffers may actually use.
     """
-    free_bytes, _ = _cuda.current_context().get_memory_info()
+    from numba import cuda
+
+    free_bytes, _ = cuda.current_context().get_memory_info()
     return GpuMemoryBudget(
         accumulator_bytes=max(1, int(free_bytes * _ACCUMULATOR_VRAM_FRACTION)),
         voxel_buffer_bytes=max(1, int(free_bytes * _VOXEL_BUFFER_VRAM_FRACTION)),
     )
 
 
-def resolve_device(requested: str, *, metal: bool = False) -> str:
+class _BackendStatus(NamedTuple):
+    """The result of the check of one GPU backend on this machine.
+
+    Attributes
+    ----------
+    usable
+        Whether the backend can run its kernels.
+    fault
+        The cause when a device is present and cannot run the kernels. ``None`` when the backend
+        is usable, and when the machine has no device for it.
+    """
+
+    usable: bool
+    fault: str | None = None
+
+
+_ABSENT = _BackendStatus(usable=False)
+_USABLE = _BackendStatus(usable=True)
+
+#: The fault of an NVIDIA device that numba cannot compile kernels for.
+_NO_CUDA_TOOLKIT = "numba did not find the CUDA toolkit"
+
+#: The CUDA error of a kernel that the driver cannot link, and the reading that follows the cause.
+_PTX_VERSION_ERROR = "CUDA_ERROR_UNSUPPORTED_PTX_VERSION"
+_PTX_VERSION_HINT = "the CUDA toolkit is probably newer than the GPU driver supports"
+
+#: The longest cause that a message quotes, in characters.
+_CAUSE_LIMIT = 300
+
+
+def _cause(error: BaseException) -> str:
+    """Return the class and the message of an exception on one line, cut at the cause limit."""
+    message = "; ".join(" ".join(line.split()) for line in str(error).splitlines() if line.strip())
+    cause = f"{type(error).__name__}: {message}" if message else type(error).__name__
+    if len(cause) > _CAUSE_LIMIT:
+        cause = cause[:_CAUSE_LIMIT].rstrip() + " ..."
+    return f"{cause}; {_PTX_VERSION_HINT}" if _PTX_VERSION_ERROR in cause else cause
+
+
+def _launch_cuda_probe() -> None:
+    """Compile, link and launch a one-thread CUDA kernel, and check the value that it returns."""
+    from numba import cuda
+    from numba.core.errors import NumbaPerformanceWarning
+
+    @cuda.jit
+    def probe(out: np.ndarray) -> None:
+        out[0] = 1.0
+
+    with warnings.catch_warnings():
+        # A launch of one thread always warns about low occupancy.
+        warnings.simplefilter("ignore", NumbaPerformanceWarning)
+        out = cuda.to_device(np.zeros(1))
+        probe[1, 1](out)
+        value = float(out.copy_to_host()[0])
+    if value != 1.0:
+        raise RuntimeError(f"the test kernel returned {value!r}, not 1.0")
+
+
+@functools.cache
+def _cuda_status() -> _BackendStatus:
+    """Check once whether the CUDA tier can run kernels on this machine.
+
+    The tier is absent without numba, without a driver, or without a device. A device has a fault
+    when numba cannot compile for it, or when a first kernel fails to compile, link, run or return
+    its value. The check catches every exception, so a GPU that cannot run never stops a run that
+    the CPU can do.
+    """
+    if not HAVE_NUMBA:
+        return _ABSENT
+    try:
+        from numba import cuda
+
+        if not cuda.is_available():
+            # numba also reports no GPU when the CUDA toolkit is missing. Only that case leaves a
+            # device that the driver lists.
+            return _BackendStatus(False, _NO_CUDA_TOOLKIT) if len(cuda.gpus) > 0 else _ABSENT
+    except Exception:
+        return _ABSENT
+    try:
+        _launch_cuda_probe()
+    except Exception as error:
+        status = _BackendStatus(False, _cause(error))
+        try:
+            # The probe made a context on the device. A run on the CPU must not keep its memory.
+            cuda.close()
+        except Exception:
+            pass
+        return status
+    return _USABLE
+
+
+@functools.cache
+def _metal_status() -> _BackendStatus:
+    """Check once whether the Apple GPU tier can run its kernels on this machine.
+
+    The tier is absent where :func:`qorona.accel.metal.have_metal` is false. A device is present
+    with a fault when the kernels do not build on it.
+    """
+    from qorona.accel.metal import have_metal
+
+    if not have_metal():
+        return _ABSENT
+    try:
+        from qorona.accel.metal_kernels import check_kernels
+
+        check_kernels()
+    except Exception as error:
+        return _BackendStatus(False, _cause(error))
+    return _USABLE
+
+
+@functools.cache
+def _warn_cpu_fallback(cause: str) -> None:
+    """Print, once for the process, that the NVIDIA GPU cannot run the kernels and the CPU runs."""
+    from rich.markup import escape
+
+    from qorona.console import print_warning
+
+    print_warning(
+        f"the NVIDIA GPU cannot run the kernels ({escape(cause)}); running on the CPU. "
+        "Use device='cpu' to skip the GPU check"
+    )
+
+
+def has_kernel(tier: Tier, stage: Stage) -> bool:
+    """Return whether a tier has a kernel for a stage."""
+    if tier == "cuda" or tier == "cpu":
+        return True
+    if tier == "metal":
+        return stage in _METAL_STAGES
+    assert_never(tier)
+
+
+def resolve_device(requested: str, stage: Stage, *, no_kernel: str | None = None) -> Tier:
     """Resolve a requested device mode to the hardware tier that runs a stage.
 
-    The hardware half of the dispatch (CUDA or Metal → numba-CPU → NumPy): ``"auto"`` selects the
-    CUDA GPU when one is present (:data:`HAVE_CUDA`) and the CPU otherwise; ``"gpu"`` demands a GPU
-    and raises if the stage cannot run on one (the loud ``--device gpu`` failure); ``"cpu"`` always
-    selects the CPU. The *JIT-ability* half (a field without ``_jit_field`` / ``store_path`` / a
-    non-JIT-able grid) is checked separately at the dispatcher, which falls back to NumPy there.
+    ``"cpu"`` always selects the CPU and checks no GPU. ``"auto"`` selects the CUDA tier when an
+    NVIDIA GPU can run the kernels, and the CPU otherwise. ``"gpu"`` demands a GPU: the CUDA tier,
+    or the Apple GPU tier for a stage that has a kernel there. ``"auto"`` never selects the Apple
+    GPU.
 
-    The Apple GPU runs only a stage that has a Metal kernel, and only on request: ``"gpu"`` selects
-    it when no CUDA GPU is present and ``metal`` is true. ``"auto"`` never selects it.
+    A GPU is checked at the first request that can select it, and the result is kept for the
+    process. Each stage and the provenance stamp therefore get the same answer. A GPU that is
+    present and cannot run its kernels gives the CPU under ``"auto"``, with one warning that names
+    the cause. Under ``"gpu"`` it gives an error.
 
     Parameters
     ----------
     requested
         One of ``"auto"``, ``"gpu"``, ``"cpu"``.
-    metal
-        Whether the calling stage has a Metal kernel (the paint builder of the volume).
+    stage
+        The stage that runs on the tier.
+    no_kernel
+        The reason why no kernel can run the work of the caller, or ``None`` when one can.
+        Examples are a field or a grid without a kernel payload, and a stored path. With a reason
+        no GPU is checked: ``"auto"`` gives the CPU, and ``"gpu"`` raises with the reason.
 
     Returns
     -------
-    str
-        ``"gpu"`` (the CUDA tier), ``"metal"`` (the Apple GPU tier, only if ``metal`` is true) or
-        ``"cpu"``.
+    Tier
+        ``"cuda"``, ``"metal"`` or ``"cpu"``.
 
     Raises
     ------
     ValueError
-        If ``requested`` is not a known mode, or ``"gpu"`` is requested and the stage cannot run
-        on a GPU of this machine.
+        If ``requested`` is not a known mode, or ``"gpu"`` is requested and no GPU of this machine
+        can run the work.
     """
     if requested not in ("auto", "gpu", "cpu"):
         raise ValueError(f"device must be one of ('auto', 'gpu', 'cpu'), got {requested!r}")
     if requested == "cpu":
         return "cpu"
-    if HAVE_CUDA:
-        return "gpu"
-    if requested == "auto":
+    if no_kernel is not None:
+        if requested == "gpu":
+            raise ValueError(f"device='gpu' cannot be used because {no_kernel}; use device='auto'")
         return "cpu"
+    return _resolve_gpu(requested, stage)
+
+
+def _resolve_gpu(requested: str, stage: Stage) -> Tier:
+    """Select the tier of a stage for a request that can use a GPU (``"auto"`` or ``"gpu"``).
+
+    The only caller of the GPU checks. The CUDA tier comes first.
+    """
+    cuda_status = _cuda_status()
+    if cuda_status.usable:
+        return "cuda"
+    if requested == "auto":
+        if cuda_status.fault is not None:
+            _warn_cpu_fallback(cuda_status.fault)
+        return "cpu"
+    if cuda_status.fault is not None:
+        raise ValueError(
+            "device='gpu' requested, but the NVIDIA GPU cannot run the kernels "
+            f"({cuda_status.fault}); use device='cpu'"
+        )
     from qorona.accel.metal import have_metal
 
     if not have_metal():
         raise ValueError(
-            "device='gpu' requested but no usable CUDA GPU is present (numba.cuda reports "
-            "is_available() == False); use device='auto' to fall back to the CPU"
+            "device='gpu' requested, but this machine has no GPU that Qorona can use; "
+            "use device='auto' or device='cpu'"
         )
-    if not metal:
+    if not has_kernel("metal", stage):
         raise ValueError(
             "device='gpu' requested, but the Apple GPU runs only the paint builder of the Q⊥ "
             "volume and this stage has no Apple GPU kernel; use device='auto' or device='cpu'"
         )
+    metal_status = _metal_status()
+    if not metal_status.usable:
+        raise ValueError(
+            "device='gpu' requested, but the Apple GPU cannot run the kernels "
+            f"({metal_status.fault}); use device='cpu'"
+        )
     return "metal"
 
 
-def metal_precision(requested: str) -> str:
-    """Return the precision of the Apple GPU tier for a requested precision mode.
+def tier_precision(tier: Tier, requested: str) -> str:
+    """Return the precision mode that applies on a tier for a requested precision mode.
 
-    The tier has one precision, float32, because Metal has no double precision. ``"mixed"`` and
-    ``"float32"`` both give it.
+    The Apple GPU tier has one precision, float32, because Metal has no double precision.
+    ``"mixed"`` and ``"float32"`` both give it. The CUDA and CPU tiers give the requested mode.
 
     Raises
     ------
     ValueError
-        If ``requested`` is ``"float64"``.
+        If the tier is the Apple GPU and ``requested`` is ``"float64"``.
     """
-    if requested == "float64":
-        raise ValueError(
-            "precision='float64' is not available on the Apple GPU, which computes in float32; "
-            "use device='cpu' for a float64 build"
-        )
-    return "float32"
+    if tier == "metal":
+        if requested == "float64":
+            raise ValueError(
+                "precision='float64' is not available on the Apple GPU, which computes in float32; "
+                "use device='cpu' for a float64 build"
+            )
+        return "float32"
+    if tier == "cuda" or tier == "cpu":
+        return requested
+    assert_never(tier)
 
 
-def gpu_name() -> str | None:
-    """Return the current CUDA device's name (for the provenance stamp), or ``None`` if no GPU."""
-    if not HAVE_CUDA:
+def gpu_name(tier: Tier) -> str | None:
+    """Return the name of the GPU of a tier (for the provenance stamp), or ``None`` for the CPU."""
+    if tier == "cuda":
+        from numba import cuda
+
+        name = cuda.get_current_device().name
+        return name.decode() if isinstance(name, bytes) else str(name)
+    if tier == "metal":
+        from qorona.accel.metal import device_name
+
+        return device_name()
+    if tier == "cpu":
         return None
-    name = _cuda.get_current_device().name
-    return name.decode() if isinstance(name, bytes) else str(name)
+    assert_never(tier)
 
 
 __all__ = [
-    "HAVE_CUDA",
     "HAVE_NUMBA",
     "GpuMemoryBudget",
     "JitField",
     "JitGrid",
+    "Stage",
+    "Tier",
     "apply_workers",
     "gpu_memory_budget",
     "gpu_name",
-    "metal_precision",
+    "has_kernel",
     "resolve_device",
+    "tier_precision",
 ]

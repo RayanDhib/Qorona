@@ -49,14 +49,14 @@ from typing import TypeVar
 import numpy as np
 
 from qorona.accel import (
-    HAVE_CUDA,
     HAVE_NUMBA,
     JitField,
     JitGrid,
+    Stage,
     apply_workers,
     gpu_memory_budget,
-    metal_precision,
     resolve_device,
+    tier_precision,
 )
 from qorona.console import print_success, print_warning, progress_bar, status
 from qorona.field.base import Field
@@ -336,9 +336,9 @@ def _available_host_bytes() -> int:
         return 0
 
 
-def _stream_batch(device: str) -> int:
-    """Return the per-launch streaming batch for the resolved backend (GPU vs CPU granularity)."""
-    return _GPU_STREAM_BATCH if resolve_device(device) == "gpu" else _STREAM_BATCH
+def _stream_batch(device: str, stage: Stage) -> int:
+    """Return the per-launch streaming batch of a stage for its resolved backend (GPU vs CPU)."""
+    return _GPU_STREAM_BATCH if resolve_device(device, stage) == "cuda" else _STREAM_BATCH
 
 
 def _stream_chunks(
@@ -377,8 +377,8 @@ def _warm_kernels(
     grid: SphericalGrid,
     *,
     paint: bool,
-    device: str = "auto",
-    precision: str = "mixed",
+    device: str,
+    precision: str,
     show_progress: bool,
 ) -> None:
     """Trigger the one-time numba kernel compile up front, announced with a spinner.
@@ -401,8 +401,7 @@ def _warm_kernels(
     mid = 0.5 * (field.domain.inner_radius + field.domain.outer_radius)
     seed = np.array([[mid, 0.0, 0.0]])
 
-    resolved = resolve_device(device)
-    if resolved == "gpu" and HAVE_CUDA:
+    if resolve_device(device, "paint" if paint else "trace") == "cuda":
         from qorona.accel.cuda_kernels import paint_batch_cuda
         from qorona.trace.integrator import _ATOL_POS
 
@@ -425,7 +424,7 @@ def _warm_kernels(
         return
 
     with status("Compiling kernels (one-time)...", enabled=show_progress):
-        compute_squashing(field, seed, show_progress=False)
+        compute_squashing(field, seed, device="cpu", precision=precision, show_progress=False)
         if paint:
             from qorona.accel.kernels import paint_batch_jit
             from qorona.trace.integrator import _ATOL_POS
@@ -525,7 +524,7 @@ def build_volume_reference(
         nodes,
         squash,
         chunk_size=chunk_size,
-        batch=_stream_batch(device),
+        batch=_stream_batch(device, "trace"),
         label="Building Q⊥ volume (reference)",
         show_progress=show_progress,
     ):
@@ -613,8 +612,8 @@ def _build_boundary_map(
     max_reversals: int,
     turn_guard: TurnGuard,
     chunk_size: int,
-    device: str = "auto",
-    precision: str = "mixed",
+    device: str,
+    precision: str,
     show_progress: bool,
     label: str,
 ) -> _BoundaryMap:
@@ -649,7 +648,7 @@ def _build_boundary_map(
         seeds,
         squash,
         chunk_size=chunk_size,
-        batch=_stream_batch(device),
+        batch=_stream_batch(device, "trace"),
         label=label,
         show_progress=show_progress,
     ):
@@ -669,8 +668,8 @@ def _build_boundary_maps(
     max_reversals: int,
     turn_guard: TurnGuard,
     chunk_size: int,
-    device: str = "auto",
-    precision: str = "mixed",
+    device: str,
+    precision: str,
     show_progress: bool,
 ) -> tuple[_BoundaryMap, _BoundaryMap, int, int]:
     """Precompute the inner and outer boundary Q⊥ maps shared by the per-voxel and paint builders.
@@ -937,7 +936,7 @@ def build_volume_per_voxel(
         nodes,
         trace,
         chunk_size=chunk_size,
-        batch=_stream_batch(device),
+        batch=_stream_batch(device, "trace"),
         label="Filling Q⊥ volume interior (trace to boundaries)",
         show_progress=show_progress,
     ):
@@ -1027,7 +1026,7 @@ def _paint_lines_numpy(
     max_reversals: int,
     turn_guard: TurnGuard,
     chunk_size: int,
-    device: str = "auto",
+    device: str,
     show_progress: bool,
 ) -> int:
     """Paint each line's Q⊥ and footpoint polarity along its swept path, per voxel.
@@ -1044,7 +1043,7 @@ def _paint_lines_numpy(
     """
     inner_radius, outer_radius = float(grid.radii[0]), float(grid.radii[-1])
     n = len(seeds)
-    batch = min(chunk_size, _stream_batch(device))
+    batch = min(chunk_size, _stream_batch(device, "paint"))
     painted_lines = 0
     with progress_bar("Painting Q⊥ volume (NumPy)", n, enabled=show_progress) as progress:
         for start in range(0, n, batch):
@@ -1094,8 +1093,8 @@ def _paint_lines_jit(
     cfl: float,
     max_steps: int,
     chunk_size: int,
-    device: str = "auto",
-    precision: str = "mixed",
+    device: str,
+    precision: str,
     show_progress: bool,
 ) -> int:
     """Trace and paint the seeded lines via the numba or CUDA kernel, scattering each value in.
@@ -1110,7 +1109,7 @@ def _paint_lines_jit(
     """
     from qorona.trace.integrator import _ATOL_POS
 
-    use_gpu = resolve_device(device) == "gpu" and HAVE_CUDA
+    use_gpu = resolve_device(device, "paint") == "cuda"
 
     jit_field = field._jit_field()  # type: ignore[attr-defined]
     jit_grid = grid._jit_grid()
@@ -1145,7 +1144,9 @@ def _paint_lines_jit(
     # CPU (numba) path: trace-parallel + serial host scatter into the host accumulators.
     from qorona.accel.kernels import paint_batch_jit as paint_batch
 
-    paint_chunk = max(1, min(chunk_size, _stream_batch(device), _PAINT_BUFFER // max_deposits))
+    paint_chunk = max(
+        1, min(chunk_size, _stream_batch(device, "paint"), _PAINT_BUFFER // max_deposits)
+    )
     deposit_slot = np.arange(max_deposits)
     painted_lines = 0
     overflow_lines = 0
@@ -1246,7 +1247,7 @@ def _paint_lines_cuda(
     # n_tiles == 1 when the whole volume fits one tile.
     budget = gpu_memory_budget()
     chunk_grant = budget.voxel_buffer_bytes // (max_deposits * 4)
-    paint_chunk = max(1, min(int(chunk_size), _stream_batch(device), chunk_grant))
+    paint_chunk = max(1, min(int(chunk_size), _stream_batch(device, "paint"), chunk_grant))
     if n_tiles is None:
         n_tiles = max(1, -(-3 * n_nodes * 8 // budget.accumulator_bytes))
     tile_size = -(-n_nodes // n_tiles)
@@ -1377,18 +1378,14 @@ def _build_volume_paint_metal(
     Raises
     ------
     ValueError
-        If ``precision`` is ``"float64"``, or the field or the volume grid has no kernel payload.
+        If ``precision`` is ``"float64"``.
     MemoryError
         If the buffers of the build exceed the memory that the device recommends.
     """
-    metal_precision(precision)
-    jit_field = getattr(field, "_jit_field", lambda: None)()
+    tier_precision("metal", precision)
+    jit_field = field._jit_field()  # type: ignore[attr-defined]
     jit_grid = grid._jit_grid()
-    if jit_field is None or jit_grid is None:
-        raise ValueError(
-            "device='gpu' cannot be used because the field or the volume grid is not GPU-JIT-able; "
-            "use device='auto'"
-        )
+    assert jit_grid is not None  # build_volume_paint selects this tier only with both payloads
     from qorona.accel.metal_kernels import VolumeBuild
 
     inner_radius = float(grid.radii[0])
@@ -1586,7 +1583,12 @@ def build_volume_paint(
     """
     if closed not in ("neutral", "dominant"):
         raise ValueError(f"closed must be 'neutral' or 'dominant', not {closed!r}")
-    if resolve_device(device, metal=True) == "metal":
+    # A GPU paints only with the kernel payloads of both the field and the volume grid.
+    has_payloads = (
+        getattr(field, "_jit_field", lambda: None)() is not None and grid._jit_grid() is not None
+    )
+    no_kernel = None if has_payloads else "the field or the volume grid is not GPU-JIT-able"
+    if resolve_device(device, "paint", no_kernel=no_kernel) == "metal":
         return _build_volume_paint_metal(
             field,
             grid,
@@ -1687,7 +1689,7 @@ def build_volume_paint(
             seeds,
             trace_values,
             chunk_size=chunk_size,
-            batch=_stream_batch(device),
+            batch=_stream_batch(device, "trace"),
             label="Tracing field lines for Q⊥ values",
             show_progress=show_progress,
         ):

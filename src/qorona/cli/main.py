@@ -118,6 +118,7 @@ from qorona.radiation.punch_l3 import PunchL3Result
 from qorona.radiation.response import ABUNDANCE_SETS, CHANNELS
 
 if TYPE_CHECKING:
+    from qorona.accel import Tier
     from qorona.field.density import DensityVolume
     from qorona.field.plasma import PlasmaVolume
     from qorona.field.sampled import SampledField
@@ -1281,9 +1282,9 @@ _device_option = option(
     type=click.Choice(DEVICE_MODES),
     default=None,
     section="Execution",
-    help="Compute backend: auto (an NVIDIA GPU when present, else the CPU), gpu (force; errors "
-    "if absent), cpu. On a Mac with Apple silicon, gpu applies to the volume build only, which "
-    "then runs on the Apple GPU. Default auto.",
+    help="Compute backend: auto (an NVIDIA GPU when usable, else the CPU), gpu (force; errors "
+    "if none is usable), cpu. On a Mac with Apple silicon, gpu applies to the volume build only, "
+    "which then runs on the Apple GPU. Default auto.",
 )
 _render_precision_option = option(
     "--precision",
@@ -1535,7 +1536,7 @@ def _volume_config(kw: dict[str, Any], workers: int | None) -> VolumeConfig:
     return VolumeConfig(**fields)
 
 
-def _volume_tier(volume_cfg: VolumeConfig) -> str:
+def _volume_tier(volume_cfg: VolumeConfig) -> Tier:
     """Return the hardware tier of the volume build (see :func:`qorona.pipeline.volume_backend`).
 
     A request that this machine cannot run is a usage error. The commands call this before the
@@ -1555,7 +1556,7 @@ def _require_render_device(render_cfg: RenderConfig) -> None:
     from qorona.accel import resolve_device
 
     try:
-        resolve_device(render_cfg.device)
+        resolve_device(render_cfg.device, "render")
     except ValueError as error:
         raise click.ClickException(str(error)) from error
 
@@ -2756,7 +2757,7 @@ def render(
 
     The seconds-scale stage: load the volume, integrate it for one camera / preset / display, write
     the PNG(s) with the on-image stamp, and print the metrics. Repeat for new viewpoints off the
-    same volume. Runs on the GPU when one is present (`--device` selects; `--device cpu` forces
+    same volume. Runs on the GPU when one is usable (`--device` selects; `--device cpu` forces
     the reference CPU path).
     """
     kw["device"] = device
@@ -2916,10 +2917,7 @@ def run(
         frame=input_cfg.solution_frame,
     )
     weighting_cfg = _weighting_config(kw)
-    render_cfg = _render_config(kw, workers)
-    if _volume_tier(volume_cfg) == "metal":
-        # The Apple GPU has a kernel for the volume build only, so the render runs on the CPU.
-        render_cfg = replace(render_cfg, device="cpu")
+    render_cfg = pipeline.run_render_config(_render_config(kw, workers), _volume_tier(volume_cfg))
     _open_opacity_gate(
         render_cfg, closed=volume_cfg.closed, polarity=volume_cfg.builder != "reference"
     )

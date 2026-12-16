@@ -5,7 +5,8 @@ The numerical kernels have their own analytic tests; this guards the command wir
 parsing, help levels, config assembly, volume save/load, PNG output) they never touch. It runs on
 the tiny hand-written mesh from :mod:`test_readers`, with the cheapest grid, the nearest-cell
 resampler (the k-NN default needs more cells than the mesh has), the ``fast`` quality preset, and
-a 64x64 image, pinned to ``--device cpu`` so it is deterministic and GPU-free.
+a 64x64 image, pinned to ``--device cpu`` so it is deterministic and GPU-free. It also checks that
+no stage of a command that is pinned to the CPU asks for a GPU.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 from click.testing import CliRunner
 from PIL import Image
 from test_readers import MINIMAL_CFMESH
@@ -20,12 +22,23 @@ from test_readers import MINIMAL_CFMESH
 from qorona.cli.main import main
 
 
-def test_cli_build_render_roundtrip(tmp_path: Path) -> None:
+def test_cli_build_render_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mesh = tmp_path / "minimal.CFmesh"
     mesh.write_text(MINIMAL_CFMESH)
     volume = tmp_path / "mini.qor"
     image = tmp_path / "mini.png"
     runner = CliRunner()
+
+    # Each command of this test that takes --device gets --device cpu. A device request that a call
+    # drops on its way down becomes "auto", which can select a GPU. The test machine can have no
+    # GPU, so the test records each request that reaches the GPU selection: there must be none.
+    gpu_requests: list[tuple[str, str]] = []
+
+    def record_gpu_request(requested: str, stage: str) -> str:
+        gpu_requests.append((requested, stage))
+        return "cpu"
+
+    monkeypatch.setattr("qorona.accel._resolve_gpu", record_gpu_request)
 
     # The two-level help: the default view keeps the engine knobs out and points to --help-all;
     # the full view shows them under their pipeline-stage section. Hand-rolled formatter wiring
@@ -39,38 +52,66 @@ def test_cli_build_render_roundtrip(tmp_path: Path) -> None:
     assert "--rtol" in full.output
     assert "Volume:" in full.output
 
-    build = runner.invoke(
+    build_options = [
+        "--timestamp",
+        "2024-01-01T00:00:00",
+        "--frame",
+        "stonyhurst",
+        "--resampler",
+        "nearest-cell",
+        "--inner-radius",
+        "1",
+        "--outer-radius",
+        "2.5",
+        "--n-r",
+        "6",
+        "--n-theta",
+        "6",
+        "--n-phi",
+        "12",
+        "--quality",
+        "fast",
+        "--device",
+        "cpu",
+        "--quiet",
+    ]
+    build = runner.invoke(main, ["build", str(mesh), "-o", str(volume), *build_options])
+    assert build.exit_code == 0, build.output
+    assert volume.exists()
+
+    # The other two builders and the one-shot chain reach the tracer by other routes.
+    by_reference = runner.invoke(
         main,
         [
             "build",
             str(mesh),
             "-o",
-            str(volume),
-            "--timestamp",
-            "2024-01-01T00:00:00",
-            "--frame",
-            "stonyhurst",
-            "--resampler",
-            "nearest-cell",
-            "--inner-radius",
-            "1",
-            "--outer-radius",
-            "2.5",
-            "--n-r",
-            "6",
-            "--n-theta",
-            "6",
-            "--n-phi",
-            "12",
-            "--quality",
-            "fast",
-            "--device",
-            "cpu",
-            "--quiet",
+            str(tmp_path / "ref.qor"),
+            "--builder",
+            "reference",
+            *build_options,
         ],
     )
-    assert build.exit_code == 0, build.output
-    assert volume.exists()
+    assert by_reference.exit_code == 0, by_reference.output
+    one_shot = runner.invoke(
+        main,
+        [
+            "run",
+            str(mesh),
+            "-o",
+            str(tmp_path / "one_shot.png"),
+            "--builder",
+            "per-voxel",
+            "--fov",
+            "2.5",
+            "--width",
+            "32",
+            "--height",
+            "32",
+            *build_options,
+        ],
+    )
+    assert one_shot.exit_code == 0, one_shot.output
 
     render = runner.invoke(
         main,
@@ -87,6 +128,8 @@ def test_cli_build_render_roundtrip(tmp_path: Path) -> None:
             "64",
             "--height",
             "64",
+            "--device",
+            "cpu",
             "--quiet",
         ],
     )
@@ -111,6 +154,8 @@ def test_cli_build_render_roundtrip(tmp_path: Path) -> None:
             "64",
             "--height",
             "64",
+            "--device",
+            "cpu",
             "--quiet",
         ],
     )
@@ -189,9 +234,13 @@ def test_cli_build_render_roundtrip(tmp_path: Path) -> None:
             "2.5",
             "--longitude",
             "0",
+            "--device",
+            "cpu",
             "--quiet",
         ],
     )
     assert rejected.exit_code != 0
     assert isinstance(rejected.exception, SystemExit)
     assert "not a" in rejected.output.lower()
+
+    assert gpu_requests == []

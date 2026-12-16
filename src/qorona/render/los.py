@@ -48,7 +48,7 @@ recipe: the explicit large- and small-field-of-view weightings of Mikić et al. 
 Supplementary Note 2, implemented verbatim, except that Qorona integrates log₁₀ **Q⊥** in place
 of log₁₀ Q. Every constant is overridable: they are display choices, not physics.
 
-The quadrature runs on a CUDA one-ray-per-thread kernel when a GPU is present and the grids are
+The quadrature runs on a CUDA one-ray-per-thread kernel when a GPU is usable and the grids are
 JIT-able, else on a numba ``prange``-over-rays kernel (each ray on its own lane); the NumPy
 implementation is the no-numba fallback and both kernels' reference, and all paths agree to
 floating-point noise (``validation/render_parity.py`` characterizes the GPU tiers).
@@ -1049,8 +1049,8 @@ def render(
     Dispatches to a CUDA one-ray-per-thread kernel when a GPU is usable (``device``) and the grids
     are JIT-able, else to a numba ``prange``-over-rays kernel when numba is installed, else to the
     single-threaded NumPy path (also both kernels' reference); all paths are output-identical to
-    floating-point noise. ``device="gpu"`` demands a GPU and raises without one; a non-JIT-able
-    grid falls back silently, exactly as the volume build does.
+    floating-point noise. ``device="gpu"`` demands a GPU and raises without one, or when a grid is
+    not JIT-able; under ``"auto"`` a non-JIT-able grid takes the NumPy path.
 
     The optional Thomson weight (``thomson``) is an off-by-default radiometric factor on an
     axis orthogonal to the geometric ``preset``: it biases the rendered Q⊥ toward bright dense
@@ -1141,7 +1141,8 @@ def render(
         the CUDA path and without numba; the NumPy fallback is single-threaded.
     device
         Compute backend: ``"auto"`` (the default) selects the GPU when one is usable and the CPU
-        otherwise; ``"gpu"`` demands a GPU (raises without one); ``"cpu"`` forces the CPU tiers.
+        otherwise; ``"gpu"`` demands a GPU (raises without one, and for a grid that the kernels
+        cannot read); ``"cpu"`` forces the CPU tiers.
     precision
         CUDA kernel tier, GPU only (the CPU tiers always compute in float64): ``"mixed"`` (the
         default) samples in float32 and accumulates in float64; ``"float64"`` is the all-double
@@ -1250,7 +1251,8 @@ def render(
     # The kernels need both the volume grid and (when weighting) the density grid to be JIT-able.
     thomson_jit = thomson is None or thomson.density.grid._jit_grid() is not None
     kernel_grids = volume.grid._jit_grid() is not None and thomson_jit
-    if resolve_device(device) == "gpu" and kernel_grids:
+    no_kernel = None if kernel_grids else "the volume grid or the density grid is not GPU-JIT-able"
+    if resolve_device(device, "render", no_kernel=no_kernel) == "cuda":
         return _render_cuda(
             volume,
             camera,

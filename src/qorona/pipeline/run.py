@@ -29,6 +29,7 @@ import numpy as np
 from astropy import units as u
 
 from qorona import __version__
+from qorona.accel import Stage, Tier, gpu_name, has_kernel, resolve_device, tier_precision
 from qorona.config import (
     BrightnessConfig,
     CameraConfig,
@@ -124,48 +125,51 @@ _PRESETS: dict[str, WeightingPreset] = {"large-fov": LARGE_FOV, "small-fov": SMA
 _ARTIFACT_FORMAT = "qorona-volume-v1"
 
 
-def _resolved_backend(device: str, *, metal: bool = False) -> str:
+def _volume_stage(volume_cfg: VolumeConfig) -> Stage:
+    """Return the stage that the builder of a volume config runs as."""
+    return "paint" if volume_cfg.builder == "paint" else "trace"
+
+
+def _resolved_backend(device: str, stage: Stage) -> str:
     """Resolve a requested device to the concrete backend string stamped in provenance.
 
     ``"gpu:NVIDIA GeForce RTX 4080"`` or ``"gpu:Apple M4 Max"`` when the stage ran on a GPU, else
     ``"cpu"``. Resolved at stamp time (the ``.qor`` is cached and reused across cameras, so the
     *resolved* backend, not the requested ``auto``, is the reproducible fact). The hardware tier
-    only (gpu/cpu); shared by the volume-build and render stamps. ``metal`` says whether the stage
-    has an Apple GPU kernel (see :func:`~qorona.accel.resolve_device`).
+    only (gpu/cpu); shared by the volume-build and render stamps.
     """
-    from qorona.accel import gpu_name, resolve_device
-
-    tier = resolve_device(device, metal=metal)
+    tier = resolve_device(device, stage)
     if tier == "cpu":
         return "cpu"
-    if tier == "metal":
-        from qorona.accel.metal import device_name
-
-        name = device_name()
-    else:
-        name = gpu_name()
+    name = gpu_name(tier)
     return f"gpu:{name}" if name else "gpu"
 
 
-def volume_backend(volume_cfg: VolumeConfig) -> str:
-    """Return the hardware tier that builds the volume: ``"cpu"``, ``"gpu"`` or ``"metal"``.
+def volume_backend(volume_cfg: VolumeConfig) -> Tier:
+    """Return the hardware tier that builds the volume (a :data:`qorona.accel.Tier`).
 
-    ``"gpu"`` is the CUDA tier and ``"metal"`` the Apple GPU tier, which runs the ``paint`` builder
-    in float32. Call this before the read, so that a request that the machine cannot run stops at
-    once and not after the read and the resample.
+    Call this before the read, so that a request that the machine cannot run stops at once and not
+    after the read and the resample.
 
     Raises
     ------
     ValueError
-        If ``device`` is ``"gpu"`` and no GPU of this machine can run the builder, or if the Apple
-        GPU is selected with ``precision`` ``"float64"``.
+        If ``device`` is ``"gpu"`` and no GPU of this machine can run the builder, or if the tier
+        does not have the requested ``precision``.
     """
-    from qorona.accel import metal_precision, resolve_device
-
-    tier = resolve_device(volume_cfg.device, metal=volume_cfg.builder == "paint")
-    if tier == "metal":
-        metal_precision(volume_cfg.precision)
+    tier = resolve_device(volume_cfg.device, _volume_stage(volume_cfg))
+    tier_precision(tier, volume_cfg.precision)
     return tier
+
+
+def run_render_config(render_cfg: RenderConfig, volume_tier: Tier) -> RenderConfig:
+    """Return the render config of a run that builds its volume on ``volume_tier``.
+
+    A GPU that builds the volume and has no render kernel leaves the render to the CPU.
+    """
+    if has_kernel(volume_tier, "render"):
+        return render_cfg
+    return replace(render_cfg, device="cpu")
 
 
 # --- Grid / strategy construction --------------------------------------------------------------
@@ -1165,16 +1169,16 @@ def run(cfg: RunConfig, *, show_progress: bool = True) -> RenderResult:
     top-level
     ``cfg.workers``, when set, fans out to both the volume build and the render (overriding the
     sub-configs' own ``workers``). ``cfg.device``, when it is not ``"auto"``, fans out the same
-    way. On a Mac with Apple silicon ``"gpu"`` builds the volume on the Apple GPU and renders on
-    the CPU.
+    way. When the GPU that builds the volume has no render kernel, as on a Mac with Apple silicon,
+    the render runs on the CPU.
     """
     volume_cfg = cfg.volume if cfg.workers is None else replace(cfg.volume, workers=cfg.workers)
     render_cfg = cfg.render if cfg.workers is None else replace(cfg.render, workers=cfg.workers)
     if cfg.device != "auto":
         volume_cfg = replace(volume_cfg, device=cfg.device)
-        # The Apple GPU has a kernel for the volume build only, so the render then runs on the CPU.
-        on_apple_gpu = volume_backend(volume_cfg) == "metal"
-        render_cfg = replace(render_cfg, device="cpu" if on_apple_gpu else cfg.device)
+        render_cfg = run_render_config(
+            replace(render_cfg, device=cfg.device), volume_backend(volume_cfg)
+        )
     field = build_field(cfg.input, cfg.grid, show_progress=show_progress)
     volume = build_volume(field, volume_cfg, cfg.grid, show_progress=show_progress)
     return render_volume(
@@ -1272,17 +1276,14 @@ def build_provenance(
     """
     volume_block = {
         **volume_cfg.to_provenance(),
-        "backend": _resolved_backend(volume_cfg.device, metal=volume_cfg.builder == "paint"),
+        "backend": _resolved_backend(volume_cfg.device, _volume_stage(volume_cfg)),
         "grid": f"{volume.grid.n_r}x{volume.grid.n_theta}x{volume.grid.n_phi}",
         "covered_fraction": covered_fraction(volume),
         "sub_floor_voxels": sub_floor_voxels(volume),
         "has_density": field.density is not None,
     }
-    if volume_backend(volume_cfg) == "metal":
-        # The Apple GPU has one precision, whichever mode was requested.
-        from qorona.accel import metal_precision
-
-        volume_block["precision"] = metal_precision(volume_cfg.precision)
+    # A tier with one precision records that precision, whichever mode was requested.
+    volume_block["precision"] = tier_precision(volume_backend(volume_cfg), volume_cfg.precision)
     return {
         "format": _ARTIFACT_FORMAT,
         "version": __version__,
@@ -1323,7 +1324,7 @@ def render_provenance(
     prov["weighting"] = weighting_cfg.to_provenance()
     prov["render"] = {
         **render_cfg.to_provenance(),
-        "backend": _resolved_backend(render_cfg.device),
+        "backend": _resolved_backend(render_cfg.device, "render"),
         "preset": result.preset_name,
         "display_mode": result.display_mode,
         "mean_coverage": float(np.mean(covered)) if covered.size else 0.0,

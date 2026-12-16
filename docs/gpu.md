@@ -13,10 +13,14 @@ qorona render ... --device cpu                      # render on the CPU
 
 | Flag | Values | Default |
 |------|--------|---------|
-| `--device` | `auto` uses an NVIDIA GPU when there is one. `gpu` stops with an error if no GPU is usable. `cpu` uses the CPU kernels. | `auto` |
+| `--device` | `auto` uses an NVIDIA GPU when one is usable, and the CPU otherwise. `gpu` stops with an error if no GPU is usable. `cpu` uses the CPU kernels and never touches the GPU. | `auto` |
 | `--precision` | GPU only. `mixed`: float32 for the field interpolation (`build`) or the volume samples (`render`), float64 for all else. `float64`: all double precision. `float32` (`build` only): experimental, all single precision. | `mixed` |
 
 - The CPU kernels are the reference. The GPU gives the same images.
+- Qorona tests the GPU with a small kernel before it reads the solution. If the GPU is there but
+  cannot run the kernels, `auto` prints one warning with the cause and runs on the CPU. `gpu` stops
+  at once and gives the cause. Two known causes are a missing CUDA toolkit and a toolkit that is
+  newer than the driver supports.
 - `mixed` and `float64` give images that look the same on the log scale.
   [`validation/render_parity.py`](https://github.com/RayanDhib/Qorona/blob/main/validation/render_parity.py)
   measures the agreement of the render.

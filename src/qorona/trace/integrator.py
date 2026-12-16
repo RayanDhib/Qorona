@@ -35,7 +35,7 @@ from functools import partial
 
 import numpy as np
 
-from qorona.accel import HAVE_CUDA, HAVE_NUMBA, resolve_device
+from qorona.accel import HAVE_NUMBA, resolve_device
 from qorona.console import print_success, progress_bar
 from qorona.field.base import Field
 from qorona.geometry import outside_colatitude_band
@@ -509,8 +509,8 @@ def _integrate(
     max_reversals: int,
     turn_guard: TurnGuard,
     store_path: bool,
-    device: str = "auto",
-    precision: str = "mixed",
+    device: str,
+    precision: str,
     progress: Callable[[int], None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[np.ndarray] | None]:
     """Integrate a flat batch of lines, via the numba kernel when usable, else the NumPy core.
@@ -547,10 +547,10 @@ def _integrate(
         ``field.reference_strength()`` into the absolute ``weak_threshold`` both engines use, so the
         threshold is the same whichever engine runs.
     device
-        Backend selection: ``"auto"`` runs on the GPU when one is present, else falls through to the
-        numba/NumPy CPU tiers; ``"gpu"`` forces the CUDA kernel and raises if no GPU is present, or
-        if ``store_path`` / a non-JIT-able field makes the kernel unusable; ``"cpu"`` skips the GPU
-        tier entirely. The GPU path is the CUDA twin of the numba kernel, validated against it.
+        Backend request: ``"auto"`` runs on the CUDA GPU when one can run the kernels, else on the
+        numba/NumPy CPU tiers; ``"gpu"`` demands the CUDA kernel and raises if no GPU can run it, or
+        if ``store_path`` / a non-JIT-able field leaves no kernel for the work; ``"cpu"`` checks no
+        GPU. The GPU path is the CUDA twin of the numba kernel, validated against it.
     precision
         CUDA kernel precision (GPU tier only; the CPU tiers always run float64): ``"mixed"``
         (default), ``"float64"``, or ``"float32"``. See :class:`~qorona.config.VolumeConfig`.
@@ -571,19 +571,16 @@ def _integrate(
     # paths are unsupported in either kernel (routed to the NumPy core).
     jit_field_method = getattr(field, "_jit_field", None) if not store_path else None
     jit_field = jit_field_method() if jit_field_method is not None else None
-
-    # Explicit device='gpu' with an unusable JIT tier is a loud error (the hardware-tier loud error
-    # for a missing GPU is raised inside resolve_device).
-    if device == "gpu" and jit_field is None:
-        reason = (
+    no_kernel = None
+    if jit_field is None:
+        no_kernel = (
             "store_path is set" if store_path else "the field is not GPU-JIT-able (no _jit_field)"
         )
-        raise ValueError(f"device='gpu' cannot be used because {reason}; use device='auto'")
 
-    resolved = resolve_device(device)
-    if resolved == "gpu" and HAVE_CUDA and jit_field is not None:
+    if resolve_device(device, "trace", no_kernel=no_kernel) == "cuda":
         from qorona.accel.cuda_kernels import integrate_batch_cuda
 
+        assert jit_field is not None  # resolve_device selects a GPU only when a kernel can run
         state0 = np.ascontiguousarray(state0, dtype=np.float64)
         terminal_state, ends, lengths = integrate_batch_cuda(
             state0,
@@ -757,9 +754,9 @@ def trace_field_lines(
     show_progress
         Whether to display progress (tracing is the pipeline's slow stage).
     device
-        Backend selection: ``"auto"`` runs on the GPU when present, else the numba/NumPy CPU tiers;
-        ``"gpu"`` forces the CUDA kernel and raises if no GPU is present or if ``store_path`` makes
-        it unusable; ``"cpu"`` skips the GPU tier.
+        Backend selection: ``"auto"`` runs on the GPU when one is usable, else the numba/NumPy CPU
+        tiers; ``"gpu"`` forces the CUDA kernel and raises if no GPU is usable or if ``store_path``
+        leaves no kernel for the trace; ``"cpu"`` skips the GPU tier.
     precision
         CUDA kernel precision (GPU tier only; the CPU tiers always run float64): ``"mixed"``
         (default), ``"float64"``, or ``"float32"``. See :class:`~qorona.config.VolumeConfig`.

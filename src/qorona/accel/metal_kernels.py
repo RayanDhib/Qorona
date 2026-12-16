@@ -47,7 +47,7 @@ from qorona.trace.integrator import (
     _SAFETY,
 )
 
-__all__ = ["VolumeBuild", "kernel_source"]
+__all__ = ["VolumeBuild", "check_kernels", "kernel_source"]
 
 _SOURCE_FILE = "metal_kernels.metal"
 _MARKER = "//@GENERATED@"
@@ -155,6 +155,18 @@ def kernel_source() -> str:
         "};",
     ]
     return template.replace(_MARKER, "\n".join(generated))
+
+
+def check_kernels() -> None:
+    """Build the kernels on the Apple GPU of this machine and release them.
+
+    Raises
+    ------
+    MetalError
+        If a kernel does not build.
+    """
+    with MetalSession(kernel_source(), _KERNELS):
+        pass
 
 
 class VolumeBuild:

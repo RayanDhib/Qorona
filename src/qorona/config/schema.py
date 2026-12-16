@@ -356,8 +356,8 @@ class VolumeConfig:
     that use them (``reference`` uses neither; ``per-voxel`` ignores ``paint_step``). ``closed`` is
     the closed-loop polarity convention baked into the volume's polarity channel (the ``paint`` and
     ``per-voxel`` builders carry it; ``reference`` omits polarity). ``device`` selects the compute
-    backend (``auto`` uses the CUDA GPU when present, else the multi-core CPU kernel; ``gpu``
-    forces a GPU and errors if absent; ``cpu`` forces the CPU). On a Mac with Apple silicon ``gpu``
+    backend (``auto`` uses the CUDA GPU when usable, else the multi-core CPU kernel; ``gpu`` forces
+    a GPU and errors if none is usable; ``cpu`` forces the CPU). On a Mac with Apple silicon ``gpu``
     selects the Apple GPU, which runs the ``paint`` builder only, and ``auto`` stays on the CPU.
     ``precision`` selects the CUDA kernel precision (GPU only; the CPU tiers are always float64):
     ``mixed`` (default) runs the tricubic field interpolation in float32 and everything else
@@ -661,7 +661,7 @@ class RenderConfig:
     shape the ``composite`` occultation mode's disk layer (its brightness relative to the inner
     corona and its desaturation) and are ignored by the other modes. ``workers`` maps to the
     render's numba thread count (``None`` = all cores). ``device`` selects the compute backend
-    (``auto`` prefers the GPU when present; ``gpu`` demands one and errors if absent; ``cpu``
+    (``auto`` prefers the GPU when usable; ``gpu`` demands one and errors if none is usable; ``cpu``
     forces the CPU) and ``precision`` the CUDA kernel tier (``mixed`` samples in float32 and
     accumulates in float64; ``float64`` is the all-double reference; ``float32`` is accepted as
     an alias of ``mixed``). ``None`` on ``step`` or ``r_occult`` resolves by solution category
