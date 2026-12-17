@@ -19,7 +19,8 @@ Each fact about a tier has one home in this module: its place in the selection
 member of :data:`Tier`, its check, and its branch in each of these functions. Outside this module
 it needs its kernels, and one branch in the dispatcher of each stage that it serves. The
 dispatchers are the tracer (:mod:`qorona.trace.integrator`), the volume builders
-(:mod:`qorona.squashing.volume`) and the render (:mod:`qorona.render.los`).
+(:mod:`qorona.squashing.volume`) and the render (:mod:`qorona.render.los`). If a dispatcher gets a
+tier that it has no branch for, it stops with an error.
 
 A JIT-capable :class:`~qorona.field.base.Field` opts in by implementing ``_jit_field()`` returning a
 :class:`JitField`, the raw payload the transport kernel needs, since the ``Field`` ABC, the

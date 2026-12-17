@@ -1252,7 +1252,8 @@ def render(
     thomson_jit = thomson is None or thomson.density.grid._jit_grid() is not None
     kernel_grids = volume.grid._jit_grid() is not None and thomson_jit
     no_kernel = None if kernel_grids else "the volume grid or the density grid is not GPU-JIT-able"
-    if resolve_device(device, "render", no_kernel=no_kernel) == "cuda":
+    tier = resolve_device(device, "render", no_kernel=no_kernel)
+    if tier == "cuda":
         return _render_cuda(
             volume,
             camera,
@@ -1271,6 +1272,8 @@ def render(
             precision=precision,
             show_progress=show_progress,
         )
+    if tier != "cpu":
+        raise AssertionError(f"the render has no branch for the {tier!r} tier")
     if HAVE_NUMBA and kernel_grids:
         return _render_numba(
             volume,

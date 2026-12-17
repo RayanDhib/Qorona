@@ -1588,7 +1588,8 @@ def build_volume_paint(
         getattr(field, "_jit_field", lambda: None)() is not None and grid._jit_grid() is not None
     )
     no_kernel = None if has_payloads else "the field or the volume grid is not GPU-JIT-able"
-    if resolve_device(device, "paint", no_kernel=no_kernel) == "metal":
+    tier = resolve_device(device, "paint", no_kernel=no_kernel)
+    if tier == "metal":
         return _build_volume_paint_metal(
             field,
             grid,
@@ -1604,6 +1605,9 @@ def build_volume_paint(
             show_progress=show_progress,
             timings=timings,
         )
+    # The rest of this builder serves the CUDA tier and the CPU.
+    if tier not in ("cuda", "cpu"):
+        raise AssertionError(f"the paint builder has no branch for the {tier!r} tier")
     inner_radius = float(grid.radii[0])
     outer_radius = float(grid.radii[-1])
     apply_workers(workers)

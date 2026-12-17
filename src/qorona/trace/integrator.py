@@ -577,7 +577,8 @@ def _integrate(
             "store_path is set" if store_path else "the field is not GPU-JIT-able (no _jit_field)"
         )
 
-    if resolve_device(device, "trace", no_kernel=no_kernel) == "cuda":
+    tier = resolve_device(device, "trace", no_kernel=no_kernel)
+    if tier == "cuda":
         from qorona.accel.cuda_kernels import integrate_batch_cuda
 
         assert jit_field is not None  # resolve_device selects a GPU only when a kernel can run
@@ -602,6 +603,8 @@ def _integrate(
         if progress is not None:
             progress(state0.shape[0])
         return terminal_state, ends, lengths, None
+    if tier != "cpu":
+        raise AssertionError(f"the tracer has no branch for the {tier!r} tier")
 
     if HAVE_NUMBA and jit_field is not None:
         from qorona.accel.kernels import integrate_batch_jit
